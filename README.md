@@ -919,6 +919,33 @@ and dashboard show leases alongside the primary allocation.
   scruffy lease release 4242 --wait           # lease ID or Slurm job ID
   ```
 
+  To attach several dedicated holds and submit an ordinary workflow in one
+  command, repeat `--hold`. Run this on a Slurm host with access to the
+  queue root:
+
+  ```bash
+  scruffy submit-workflow workflow.json --hold 4242 --hold 4243
+  ```
+
+  For a launcher that already submits the workflow (for example Koochak),
+  run `scruffy lease ensure 4242 4243` first, or call
+  `scruffy.ensure_holds(queue_root, ["4242", "4243"])` from Python.
+  Give the workflow one task per independent unit of work. Keep each task's
+  GPU, CPU, memory, time limit and dependencies in its normal manifest.
+  Scruffy uses the eligible capacity across the primary and attached holds
+  as tasks become ready. A single multi-node task still has to fit within
+  one allocation.
+
+  List only holds dedicated to this queue. Scruffy checks that each new hold
+  belongs to the Slurm user, is running with GPUs and time left, and has no
+  ordinary steps. Slurm's batch and extern steps are allowed; Scruffy cannot
+  tell what a batch script is running. Do not share a hold between controllers
+  or run work outside Scruffy on it. Already attached holds keep their existing
+  caps and project scope. New holds join the shared queue, not a reservation
+  for one workflow. If a hold fails to attach, the workflow is not submitted;
+  any holds that already attached stay attached. Repeating the command with
+  the same workflow request ID does not duplicate the workflow.
+
 - **Elastic leases** come from the main cluster when it has room. Describe the
   shapes Scruffy may request in a pools file (see
   [`examples/pools.json`](examples/pools.json)) and start the controller with

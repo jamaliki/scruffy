@@ -21,6 +21,7 @@ from .client import (
     wait_for_event_ack,
     wait_for_job,
 )
+from .held_capacity import ensure_holds
 from .models import ResourceRequest
 from .storage import ConflictError
 
@@ -33,10 +34,11 @@ __all__ = [
     "ConflictError",
     "ResourceRequest",
     "__version__",
+    "cancel_evacuation",
     "cancel_job",
     "cancel_jobs",
-    "cancel_evacuation",
     "drain_queue",
+    "ensure_holds",
     "explain",
     "observe",
     "preview_cancel_jobs",

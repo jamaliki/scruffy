@@ -47,6 +47,7 @@ falls back to `state.json`, preserving compatibility with older queue roots.
 | Re-probe automatic GPU quarantine | `scruffy gpu-reprobe NODE UUID` | `reprobe_gpu(...)` |
 | Leases, pools, and lease capacity | `scruffy leases` | `leases(root)`; MCP `resources()` |
 | Attach another allocation | `scruffy lease attach SLURM_JOB_ID` | `attach_lease(root, ...)` |
+| Ensure dedicated holds are attached | `scruffy lease ensure SLURM_JOB_ID ...` | `scruffy.ensure_holds(root, ids, ...)` |
 | Release a lease | `scruffy lease release LEASE_ID` | `release_lease(root, ...)` |
 
 All operations use `--root ROOT` or `SCRUFFY_ROOT`. Every participant must see
@@ -321,6 +322,15 @@ requests which cannot fit the current inventory when one is available.
 Submission publishes one immutable envelope; the controller revalidates it and
 admits every task or none. Accepted tasks are recoverable from one
 `submission.admitted` journal record.
+
+On a queue with live leases or a published lease-pool view, the client
+leaves capacity checks to the controller rather than using only primary
+inventory. `submit-workflow FILE --hold ID` validates the DAG structure,
+ensures the listed holds are attached, and submits the same envelope. The
+optional `holds` field in the CLI response lists the resulting attachment
+states and is not part of workflow identity. For Python launchers, call
+`scruffy.ensure_holds(root, ids)` before your existing submission. The helper
+uses the current lease command protocol and does not request new capacity.
 
 Workflow identity is `(project_id, workflow_id, task_id)`; dependencies only
 resolve inside that project. Task IDs cannot contain `:`. A succeeded task

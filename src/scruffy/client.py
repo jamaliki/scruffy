@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .bulk import cancel_preview, cancel_selector
+from .leases import is_live
 from .models import (
     DEFAULT_PROJECT,
     TERMINAL_JOB_STATES,
@@ -144,11 +145,17 @@ def submit_job(
 
 
 def _current_inventory(root: Path) -> tuple[NodeInventory, ...] | None:
-    """Decode the current controller inventory when a queue is already live."""
+    """Use a local fit check only when the primary is the entire capacity."""
 
     snapshot = load_state(root)
     nodes = snapshot.get("nodes") if isinstance(snapshot, dict) else None
     if not isinstance(nodes, dict) or not nodes:
+        return None
+    if snapshot.get("lease_pools") or any(
+        is_live(lease) for lease in snapshot.get("leases", {}).values()
+    ):
+        # Do not reject work that fits a lease, or combine nodes from different
+        # allocations. The controller checks each allocation during admission.
         return None
     return tuple(
         NodeInventory.from_dict(node["capacity"])

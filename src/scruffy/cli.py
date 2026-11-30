@@ -43,6 +43,7 @@ from .client import (
 )
 from .controller import run_controller
 from .dashboard import run_dashboard
+from .held_capacity import ensure_holds
 from .leases import load_lease_settings
 from .models import (
     DEFAULT_PROJECT,
@@ -57,6 +58,7 @@ from .slurm import (
     load_inventory,
 )
 from .storage import StorageError, tail_window
+from .submissions import workflow_submission
 from .summary import (
     BLOCKED_VIEW_STATES,
     QUEUE_VIEW_STATES,
@@ -310,6 +312,14 @@ def _lease_release(arguments: argparse.Namespace) -> int:
     return _lease_outcome(arguments, request, "releasing")
 
 
+def _lease_ensure(arguments: argparse.Namespace) -> int:
+    holds = ensure_holds(
+        _root(arguments), arguments.hold, project_id=_project(arguments), timeout=arguments.timeout
+    )
+    _json({"holds": holds})
+    return 0
+
+
 def _submit(arguments: argparse.Namespace) -> int:
     command = _command(arguments)
     gpus = arguments.gpus_per_node
@@ -388,15 +398,21 @@ def _validate_workflow(arguments: argparse.Namespace) -> int:
 
 def _submit_workflow(arguments: argparse.Namespace) -> int:
     request_id, workflow_id, tasks, project_id = _workflow_file(arguments)
-    _json(
-        submit_workflow(
-            _root(arguments),
-            request_id=request_id,
-            workflow_id=workflow_id,
-            tasks=tasks,
-            project_id=project_id,
+    root = _root(arguments)
+    fields = {
+        "request_id": request_id,
+        "workflow_id": workflow_id,
+        "tasks": tasks,
+        "project_id": project_id,
+    }
+    holds = None
+    if arguments.hold:
+        workflow_submission(**fields)
+        holds = ensure_holds(
+            root, arguments.hold, project_id=project_id, timeout=arguments.hold_timeout
         )
-    )
+    result = submit_workflow(root, **fields)
+    _json(result if holds is None else {**result, "holds": holds})
     return 0
 
 
@@ -937,6 +953,15 @@ def build_parser() -> argparse.ArgumentParser:
             "--project",
             help="override project_id in the document (or SCRUFFY_PROJECT)",
         )
+        if command_name == "submit-workflow":
+            workflow_command.add_argument(
+                "--hold", action="append", default=[], metavar="SLURM_JOB_ID",
+                help="ensure this dedicated Slurm hold is attached first (repeatable)",
+            )
+            workflow_command.add_argument(
+                "--hold-timeout", type=float, default=60,
+                help="seconds to wait for hold attachment receipts (default: 60)",
+            )
         workflow_command.set_defaults(handler=handler)
 
     show = commands.add_parser("status", help="show the queue or one job")
@@ -1029,6 +1054,13 @@ def build_parser() -> argparse.ArgumentParser:
     lease_attach.add_argument("--wait", action="store_true", help="wait for the outcome")
     lease_attach.add_argument("--timeout", type=float, help="bound --wait in seconds")
     lease_attach.set_defaults(handler=_lease_attach)
+    lease_ensure = lease_commands.add_parser(
+        "ensure", help="attach one or more dedicated Slurm holds and wait for confirmation"
+    )
+    lease_ensure.add_argument("hold", nargs="+", metavar="SLURM_JOB_ID")
+    lease_ensure.add_argument("--timeout", type=float, default=60, help="receipt wait in seconds")
+    lease_ensure.add_argument("--project", help="check existing hold scope for this project")
+    lease_ensure.set_defaults(handler=_lease_ensure)
     lease_release = lease_commands.add_parser(
         "release",
         help="stop placing work on a lease and give it back when idle",

@@ -644,13 +644,13 @@ def _process() -> mock.MagicMock:
 
 class HubControllerTests(unittest.TestCase):
     def _attach(
-        self, controller, slurm_job_id: str = "5001", **command: object
+        self, controller, slurm_job_id: str = "5001", *, inventory=LEASE_INVENTORY, **command: object
     ) -> dict[str, object]:
-        incarnation = AllocationIncarnation(slurm_job_id, 0, LEASE_INVENTORY)
+        incarnation = AllocationIncarnation(slurm_job_id, 0, inventory)
         with (
             mock.patch(
                 "scruffy.lease_runtime.discover_slurm_allocation",
-                return_value=({node.name: node for node in LEASE_INVENTORY}, incarnation),
+                return_value=({node.name: node for node in inventory}, incarnation),
             ),
             mock.patch(
                 "scruffy.lease_runtime.lease_job",
@@ -712,6 +712,28 @@ class HubControllerTests(unittest.TestCase):
                 self.assertEqual("running", restarted.state["leases"][lease_id]["state"])
             finally:
                 restarted.journal.close()
+
+    def test_one_workflow_uses_both_attached_holds_without_duplicate_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "queue"
+            _write_hub_queue(root, [_queued_job(root, f"sample-{i}") for i in range(5)])
+            controller = _hub(root)
+            try:
+                first = self._attach(controller)["lease_id"]
+                second = self._attach(
+                    controller, "5002", inventory=(NodeInventory("second-node", (0, 1), 8, 64),)
+                )["lease_id"]
+                with mock.patch(
+                    "scruffy.lifecycle.subprocess.Popen", side_effect=lambda *a, **kw: _process()
+                ) as popen:
+                    schedule(controller)
+                jobs = controller.state["jobs"].values()
+                self.assertEqual(popen.call_count, 4)
+                self.assertEqual(sum(job.get("lease_id") == first for job in jobs), 2)
+                self.assertEqual(sum(job.get("lease_id") == second for job in jobs), 2)
+                self.assertEqual(sum(job["state"] == "queued" for job in jobs), 1)
+            finally:
+                controller.journal.close()
 
     def test_ended_lease_loses_its_job_and_admits_a_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
