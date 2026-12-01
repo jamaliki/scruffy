@@ -36,12 +36,15 @@ from .lease_runtime import (
     lease_command_outcome,
     observe_leases,
     plan_and_apply_leases,
+    release_idle_on_shutdown,
     release_lease,
+    report_autoscale,
     write_lease_heartbeat,
 )
 from .leases import (
     LeaseSettings,
     is_live,
+    lease_accepts,
     lease_inventory,
     pool_accepts,
 )
@@ -506,6 +509,7 @@ def _initialize_controller(
                     )
                 },
             )
+        report_autoscale(controller)
     return controller
 
 
@@ -641,8 +645,19 @@ def _capacity_can_ever_fit(
         pool_accepts(pool, request, project_id) for pool in settings.pools
     ):
         return True
+    now = time.time()
     for lease in controller.state.get("leases", {}).values():
-        if is_live(lease):
+        if lease.get("kind") == "elastic":
+            if lease_accepts(
+                lease,
+                request,
+                project_id,
+                now,
+                settings=settings,
+                untimed_margin_seconds=controller.drain_before_end_seconds,
+            ):
+                return True
+        elif is_live(lease):
             inventory = lease_inventory(lease)
             if inventory and request_can_ever_fit(inventory, request):
                 return True
@@ -4065,9 +4080,11 @@ def _serve(controller: Controller) -> None:
         drain_messages(controller)
         poll_processes(controller)
         if controller.launcher == "slurm":
-            controller.state["allocation"]["state"] = "controller_stopped"
-            controller.state["allocation"]["controller_stopped_at"] = utc_now()
-            emit(controller, "allocation.controller_stopped")
+            with group_commit(controller):
+                release_idle_on_shutdown(controller)
+                controller.state["allocation"]["state"] = "controller_stopped"
+                controller.state["allocation"]["controller_stopped_at"] = utc_now()
+                emit(controller, "allocation.controller_stopped")
         else:
             controller.state["allocation"]["state"] = "ended"
             controller.state["allocation"]["finished_at"] = utc_now()

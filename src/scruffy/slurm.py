@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -234,12 +235,11 @@ def _gpu_count(values: Mapping[str, str]) -> int:
 
 def _memory_mib(values: Mapping[str, str]) -> int:
     value = values.get("mem", "")
-    match = re.fullmatch(r"([0-9]+)([KMGT])", value, re.IGNORECASE)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KMGT])", value, re.IGNORECASE)
     if match is None:
         raise ValueError("Slurm allocation has invalid memory TRES")
     units = {"K": 1, "M": 1024, "G": 1024**2, "T": 1024**3}
-    kib = int(match.group(1)) * units[match.group(2).upper()]
-    mib = kib // 1024
+    mib = Fraction(match[1]) * units[match[2].upper()] // 1024
     if mib <= 0:
         raise ValueError("Slurm allocation has no usable memory")
     return mib
@@ -415,6 +415,7 @@ def build_srun_argv(
     memory_gb_per_node: int,
     wait_seconds: int = 0,
     gpu_ids_per_node: Sequence[Sequence[int]] | None = None,
+    time_limit_seconds: int | None = None,
 ) -> list[str]:
     """Build one argv-only Slurm step for a rectangular multi-node job.
 
@@ -459,6 +460,10 @@ def build_srun_argv(
         f"--ntasks={nodes}",
         "--ntasks-per-node=1",
     ]
+    if time_limit_seconds is not None:
+        if type(time_limit_seconds) is not int or time_limit_seconds <= 0:
+            raise ValueError("time_limit_seconds must be a positive integer")
+        argv.append(f"--time={(time_limit_seconds + 59) // 60}")
     if gpus_per_node == 0:
         # Slurm steps inherit the outer allocation's GRES unless they opt out.
         # CPU-only work must not receive or hide an allocation GPU.

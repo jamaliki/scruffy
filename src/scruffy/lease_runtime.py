@@ -16,6 +16,7 @@ from typing import Any
 
 from .lease_agent import heartbeat_path
 from .leases import (
+    LEASE_ID_PREFIX,
     LIVE_LEASE_STATES,
     LeaseDemand,
     LeaseSettings,
@@ -28,7 +29,13 @@ from .leases import (
     plan_leases,
     prune_ended_leases,
 )
-from .models import ACTIVE_JOB_STATES, ResourceRequest, job_project, normalize_project_id
+from .models import (
+    ACTIVE_JOB_STATES,
+    ResourceRequest,
+    is_system_job,
+    job_project,
+    normalize_project_id,
+)
 from .runtime import Controller, stop_launcher
 from .scheduler import project_gpu_usage, queue_priority_key
 from .slurm import (
@@ -387,7 +394,11 @@ def observe_leases(controller: Controller) -> None:
         controller.lease_observation_error = None
         _notice(controller, None, "", resolved=True)
     controller.user_gpus_in_use = sum(job.gpus for job in observed if not job.terminal)
-    controller.lease_observed_at = time.time()
+    controller.observed_lease_jobs = {
+        job.name: job.job_id
+        for job in observed
+        if not job.terminal and job.name.startswith(LEASE_ID_PREFIX)
+    }
     by_id = {job.job_id: job for job in observed}
     by_name: dict[str, list[SlurmJobObservation]] = {}
     for job in observed:
@@ -422,6 +433,9 @@ def _observe_lease(
             lease["state"] = "pending"
         _emit_lease(controller, "lease.submitted", lease, recovered=True)
     observed = by_id.get(str(lease["slurm_job_id"]))
+    if observed is not None and lease.get("kind") == "elastic" and observed.name != lease_id:
+        _end_lease(controller, lease, "slurm_job_changed")
+        return
     if observed is None or observed.terminal:
         absences = controller.lease_absences.get(lease_id, 0) + 1
         controller.lease_absences[lease_id] = absences
@@ -435,7 +449,9 @@ def _observe_lease(
     controller.lease_absences.pop(lease_id, None)
     if observed.state in _RUNNING_SLURM_STATES:
         if lease["state"] in {"requested", "pending"}:
-            _start_lease(controller, lease, observed)
+            settings = controller.lease_settings
+            if settings is not None and settings.pool(lease.get("pool")) is not None:
+                _start_lease(controller, lease, observed)
         elif lease["state"] in {"running", "releasing"}:
             _check_running_lease(controller, lease, observed)
         return
@@ -445,8 +461,12 @@ def _observe_lease(
         _end_lease(controller, lease, "requeued")
         return
     estimated = format_time(observed.start_at) if observed.start_at else None
-    lease["estimated_start_at"] = estimated
-    if lease["state"] == "requested" or lease.get("pending_reason") != observed.reason:
+    if (
+        lease["state"] == "requested"
+        or lease.get("pending_reason") != observed.reason
+        or lease.get("estimated_start_at") != estimated
+    ):
+        lease["estimated_start_at"] = estimated
         if lease["state"] == "requested":
             lease["state"] = "pending"
         lease["pending_reason"] = observed.reason
@@ -502,19 +522,42 @@ def _check_running_lease(
 # Release
 
 
+def release_idle_on_shutdown(controller: Controller) -> None:
+    """Return idle elastic capacity and leave active steps for restart recovery."""
+
+    busy = busy_lease_ids(controller)
+    for lease_id, lease in _leases(controller).items():
+        if (
+            lease_id not in busy
+            and lease.get("kind") == "elastic"
+            and is_live(lease)
+            and lease.get("state") != "releasing"
+        ):
+            _mark_releasing(controller, lease, "controller_stopped")
+    advance_releases(controller)
+
+
 def advance_releases(controller: Controller) -> None:
     """Give back releasing leases once no job is left on them."""
 
     busy = busy_lease_ids(controller)
     now = time.time()
     for lease in list(_leases(controller).values()):
-        if lease.get("state") != "releasing" or lease["lease_id"] in busy:
+        lease_id = str(lease["lease_id"])
+        if lease.get("state") != "releasing" or lease_id in busy:
             continue
         if lease.get("kind") == "attached":
             _end_lease(controller, lease, "detached")
             continue
+        if lease.get("kind") != "elastic":
+            continue
         slurm_job_id = lease.get("slurm_job_id")
-        if not isinstance(slurm_job_id, str) or not slurm_job_id:
+        if (
+            not isinstance(slurm_job_id, str)
+            or not slurm_job_id
+            or controller.lease_observation_error is not None
+            or controller.observed_lease_jobs.get(lease_id) != slurm_job_id
+        ):
             continue
         attempted = parse_time(lease.get("cancel_requested_at"))
         if attempted is not None and now - attempted < CANCEL_RETRY_SECONDS:
@@ -525,7 +568,7 @@ def advance_releases(controller: Controller) -> None:
         try:
             cancel_lease(slurm_job_id)
         except Exception as exc:  # noqa: BLE001 - retried after CANCEL_RETRY_SECONDS
-            _notice(controller, str(lease["lease_id"]), str(exc), action="cancel")
+            _notice(controller, lease_id, str(exc), action="cancel")
 
 
 # ---------------------------------------------------------------------------
@@ -550,7 +593,7 @@ def _lease_demand(controller: Controller) -> list[LeaseDemand]:
     jobs = controller.state["jobs"]
     usage = project_gpu_usage(jobs.values())
     queued = sorted(
-        (job for job in jobs.values() if job["state"] == "queued"),
+        (job for job in jobs.values() if job["state"] == "queued" and not is_system_job(job)),
         key=lambda job: queue_priority_key(job, usage),
     )
     return [
@@ -560,27 +603,66 @@ def _lease_demand(controller: Controller) -> list[LeaseDemand]:
 
 
 def _committed_gpus(controller: Controller, settings: LeaseSettings) -> int | None:
-    """Return the user's GPU footprint, counting leases newer than ``squeue``."""
+    """Count Slurm jobs and live elastic requests missing from the last query."""
 
     if controller.user_gpus_in_use is None:
         return None
-    observed_at = controller.lease_observed_at
-    newer = sum(
+    unobserved = sum(
         lease_gpus(lease, settings)
-        for lease in _leases(controller).values()
+        for lease_id, lease in _leases(controller).items()
         if lease.get("kind") == "elastic"
         and lease.get("state") in LIVE_LEASE_STATES
-        and (parse_time(lease.get("requested_at")) or 0.0) > observed_at
+        and (
+            not lease.get("slurm_job_id")
+            or controller.observed_lease_jobs.get(lease_id) != lease["slurm_job_id"]
+        )
     )
-    return controller.user_gpus_in_use + newer
+    return controller.user_gpus_in_use + unobserved
+
+
+def report_autoscale(
+    controller: Controller,
+    *,
+    committed_gpus: int | None = None,
+    unplaced_jobs: int = 0,
+    ineligible_jobs: int = 0,
+) -> None:
+    """Publish the current pool budgets and any work the planner could not cover."""
+
+    settings = controller.lease_settings
+    status = None
+    if settings is not None and settings.pools:
+        status = {
+            "enabled_pools": [pool.name for pool in settings.pools],
+            "max_total_gpus": settings.max_total_gpus,
+            "committed_gpus": committed_gpus,
+            "growth_blocked": _growth_blocker(controller),
+            "unplaced_jobs": unplaced_jobs,
+            "ineligible_jobs": ineligible_jobs,
+        }
+    if controller.state.get("lease_autoscale") != status:
+        controller.state["lease_autoscale"] = status
+        emit(controller, "lease.autoscale", data={"autoscale": status})
+
+
+def _growth_blocker(controller: Controller) -> str | None:
+    if controller.stopping or controller.state.get("draining"):
+        return "draining"
+    if controller.state.get("launches_paused"):
+        return "launches_paused"
+    if controller.lease_observation_error is not None:
+        return "slurm_query_failed"
+    if controller.user_gpus_in_use is None:
+        return "awaiting_slurm"
+    return None
 
 
 def plan_and_apply_leases(controller: Controller) -> None:
     """Request, withdraw, or release elastic leases from the configured pools."""
 
-    settings = controller.lease_settings
-    if controller.launcher != "slurm" or settings is None or not settings.pools:
+    if controller.launcher != "slurm" or not leases_in_use(controller):
         return
+    settings = controller.lease_settings or LeaseSettings()
     now = time.monotonic()
     if now - controller.last_lease_plan < PLAN_INTERVAL_SECONDS:
         return
@@ -592,13 +674,7 @@ def plan_and_apply_leases(controller: Controller) -> None:
             controller.lease_idle_since.pop(lease_id, None)
         else:
             controller.lease_idle_since.setdefault(lease_id, wall)
-    allow_growth = (
-        not controller.stopping
-        and not controller.state.get("draining")
-        and not controller.state.get("launches_paused")
-        and controller.last_lease_observation > 0
-        and controller.lease_observation_error is None
-    )
+    allow_growth = bool(settings.pools) and _growth_blocker(controller) is None
     plan = plan_leases(
         settings,
         _leases(controller),
@@ -618,14 +694,29 @@ def plan_and_apply_leases(controller: Controller) -> None:
         lease = _leases(controller).get(lease_id)
         if lease is not None and lease.get("state") in {"requested", "pending", "running"}:
             _mark_releasing(controller, lease, reason)
-    for name in plan.submit:
+    if plan.cancel or plan.release:
+        advance_releases(controller)
+    failed_pools: set[str] = set()
+    for name, job_id in plan.submit:
         pool = settings.pool(name)
-        if pool is not None and not _submit_lease(controller, settings, pool):
-            break
+        if (
+            pool is not None
+            and name not in failed_pools
+            and not _submit_lease(controller, settings, pool, job_id)
+        ):
+            failed_pools.add(name)
+    report_autoscale(
+        controller,
+        committed_gpus=_committed_gpus(controller, settings),
+        unplaced_jobs=len(plan.unplaced),
+        ineligible_jobs=plan.ineligible_jobs,
+    )
 
 
-def _submit_lease(controller: Controller, settings: LeaseSettings, pool: PoolConfig) -> bool:
-    """Journal a lease request, then submit it; return false to stop this round."""
+def _submit_lease(
+    controller: Controller, settings: LeaseSettings, pool: PoolConfig, trigger_job_id: str
+) -> bool:
+    """Journal and submit a lease, or return false to skip this pool for this pass."""
 
     lease_id = new_lease_id()
     argv = build_lease_sbatch_argv(
@@ -652,7 +743,7 @@ def _submit_lease(controller: Controller, settings: LeaseSettings, pool: PoolCon
             return False
         if estimated is not None and estimated - time.time() > pool.start_within_seconds:
             _backoff_pool(controller, pool, "start_too_late")
-            return True
+            return False
     lease: dict[str, Any] = {
         "lease_id": lease_id,
         "kind": "elastic",
@@ -661,6 +752,7 @@ def _submit_lease(controller: Controller, settings: LeaseSettings, pool: PoolCon
         "slurm_job_id": None,
         "requested_at": utc_now(),
         "shape": pool.shape(),
+        "trigger_job_id": trigger_job_id,
     }
     _leases(controller)[lease_id] = lease
     _emit_lease(controller, "lease.requested", lease)

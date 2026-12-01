@@ -13,6 +13,7 @@ from unittest import mock
 
 from scruffy.slurm import (
     AllocationIncarnation,
+    _memory_mib,
     build_srun_argv,
     build_srun_environment,
     cancel_step,
@@ -417,6 +418,38 @@ class InventoryTests(unittest.TestCase):
         forged["restart_count"] = 4
         with self.assertRaisesRegex(ValueError, "digest differs"):
             AllocationIncarnation.from_dict(forged)
+
+    def test_discovers_fractional_tres_memory_on_two_nodes(self) -> None:
+        allocation = mock.Mock(stdout=json.dumps({"jobs": [{
+            "job_id": 911457,
+            "restart_cnt": 0,
+            "nodes": "gpu-[1,12]",
+            "tres_alloc_str": "cpu=224,mem=2.50T,node=2,billing=224,gres/gpu=16",
+        }]}))
+        hostnames = mock.Mock(stdout="gpu-1\ngpu-12\n")
+        with mock.patch("scruffy.slurm.subprocess.run", side_effect=[allocation, hostnames]):
+            inventory = discover_slurm_inventory(slurm_job_id="911457")
+        self.assertEqual({"gpu-1": 1280, "gpu-12": 1280}, {
+            name: item.memory_gb for name, item in inventory.items()
+        })
+        self.assertEqual(2621440, _memory_mib({"mem": "2.50T"}))
+
+    def test_rejects_unusable_or_ambiguous_tres_memory(self) -> None:
+        for value in ("2.50", "2.T", "-1G", "2e1G", "0.1K", "2.5GB"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _memory_mib({"mem": value})
+        allocation = mock.Mock(stdout=json.dumps({"jobs": [{
+            "job_id": 100,
+            "restart_cnt": 0,
+            "nodes": "gpu-[1,12]",
+            "tres_alloc_str": "cpu=224,mem=1025M,gres/gpu=16",
+        }]}))
+        hostnames = mock.Mock(stdout="gpu-1\ngpu-12\n")
+        with (
+            mock.patch("scruffy.slurm.subprocess.run", side_effect=[allocation, hostnames]),
+            self.assertRaisesRegex(ValueError, "heterogeneous memory"),
+        ):
+            discover_slurm_inventory(slurm_job_id="100")
 
     def test_explicit_resource_values_are_caps_on_discovered_capacity(self) -> None:
         allocation = mock.Mock(

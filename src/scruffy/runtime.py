@@ -167,7 +167,7 @@ class Controller:
     last_lease_heartbeat: float = 0.0
     last_lease_plan: float = 0.0
     user_gpus_in_use: int | None = None
-    lease_observed_at: float = 0.0
+    observed_lease_jobs: dict[str, str] = field(default_factory=dict)
 
     @property
     def hub(self) -> bool:

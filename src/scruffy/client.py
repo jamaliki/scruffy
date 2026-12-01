@@ -151,7 +151,7 @@ def _current_inventory(root: Path) -> tuple[NodeInventory, ...] | None:
     nodes = snapshot.get("nodes") if isinstance(snapshot, dict) else None
     if not isinstance(nodes, dict) or not nodes:
         return None
-    if snapshot.get("lease_pools") or any(
+    if snapshot.get("lease_autoscale") or snapshot.get("lease_pools") or any(
         is_live(lease) for lease in snapshot.get("leases", {}).values()
     ):
         # Do not reject work that fits a lease, or combine nodes from different

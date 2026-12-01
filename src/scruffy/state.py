@@ -981,6 +981,8 @@ def apply_lease_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     data = event.get("data")
     if not isinstance(data, dict):
         return
+    if event.get("kind") == "lease.autoscale":
+        state["lease_autoscale"] = copy.deepcopy(data.get("autoscale"))
     lease = data.get("lease")
     if isinstance(lease, dict) and isinstance(lease.get("lease_id"), str):
         leases = state.setdefault("leases", {})

@@ -241,8 +241,9 @@ exactly one allocation, with `srun --jobid` naming the primary or a lease.
 Lease records are hot state (`state.leases`). Every transition is journaled
 with the complete lease image before the controller acts on Slurm, so replay
 needs no Slurm query. That includes a `requested` image before `sbatch` and a
-`releasing` image before `scancel`. A crash after `sbatch` is resolved by
-finding the job by its name; a crash before `scancel` repeats the cancel.
+`releasing` image before `scancel`. After a crash, Scruffy finds an
+unconfirmed submission by name. It retries cancellation only if the live
+Slurm job still matches the recorded name and ID.
 States run `requested → pending → running → releasing → ended`. Only `running`
 leases accept placements, and only after two consecutive `squeue` absences (or
 a terminal Slurm state) does a lease end.
@@ -256,10 +257,12 @@ their own lease incarnation at controller restart.
 
 Placement keeps the single-writer scheduler: it first gives an opted-in
 `inherit_slot` task the nodes its last upstream just freed (a 60-second
-hand-off recorded when the task becomes ready), then tries the primary and
-then running leases, soonest-ending first, choosing the highest-priority job
-that fits each. A timed job fits a lease only if its time limit plus the
-pool's margin (120 seconds for attached leases) ends before the lease does. An
+hand-off recorded when the task becomes ready). Otherwise it places the
+highest-priority job that fits, preferring the primary, attached leases, busy
+elastic leases, then idle elastic leases. Within each group, the
+soonest-ending lease comes first. Elastic jobs must fit their pool's
+`max_job_time_seconds` if set, and their Slurm step limit plus margin must
+fit the time left on the lease. The margin for attached leases is 120 seconds. An
 untimed job may use an attached lease with no known end, or with more than
 `--drain-before-end-seconds` left, but never an elastic lease. A multi-node job
 must fit within one allocation. A node with an enforced slot-policy GPU
@@ -271,13 +274,14 @@ The elastic autoscaler is a pure function of queued demand, lease records,
 pool backoff, and the user's Slurm GPU footprint. Each pass it:
 
 1. withdraws pending leases blocked by the user's own QOS or association
-   limits, or whose estimated start exceeds the pool's `start_within_seconds`,
+   limits, or that cannot start within the pool's `start_within_seconds`,
    and backs that pool off;
-2. releases running elastic leases that have been idle for
+2. releases elastic leases in pools that no longer exist once their jobs
+   finish, and running elastic leases that have been idle for
    `idle_release_seconds` or are about to expire;
 3. packs queued work, in priority order, into pending leases first and then
    into new ones, within `max_leases`, `max_pending_leases`, `max_gpus`, and
-   `max_total_gpus`;
+   `max_total_gpus`, including leases Slurm has yet to finish releasing;
 4. withdraws settled pending leases that no queued job needs any more.
 
 Idle timing is kept in controller memory, so a restarted controller never

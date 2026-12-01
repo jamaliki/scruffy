@@ -117,6 +117,8 @@ class LeaseConfigTests(unittest.TestCase):
             {"v": 1, "pools": [{**POOL, "sbatch_args": ["--job-name=x"]}]},
             {"v": 1, "pools": [{**POOL, "max_gpus": 2}]},
             {"v": 1, "pools": [{**POOL, "time_margin_seconds": 4 * 3600}]},
+            {"v": 1, "pools": [{**POOL, "max_job_time_seconds": 0}]},
+            {"v": 1, "pools": [{**POOL, "max_job_time_seconds": 4 * 3600 - 119}]},
             {"v": 1, "pools": [{**POOL, "partition": "has space"}]},
             {"v": 1, "heartbeat_timeout_seconds": 5, "pools": []},
         ]
@@ -178,6 +180,29 @@ class LeaseFitTests(unittest.TestCase):
         self.assertFalse(pool_accepts(pool, _request(time_limit=4 * 3600), "default"))
         self.assertFalse(pool_accepts(pool, _request(gpus=8), "default"))
 
+    def test_elastic_job_cap_applies_to_new_and_granted_capacity(self) -> None:
+        settings = _settings(max_job_time_seconds=3600)
+        pool = settings.pools[0]
+        lease = _running_lease(kind="elastic", pool="h100")
+        at_cap = _request(time_limit=3600)
+        self.assertTrue(pool_accepts(pool, at_cap, "default"))
+        self.assertTrue(self._accepts(lease, at_cap, settings=settings))
+        too_long = _request(time_limit=3601)
+        self.assertFalse(pool_accepts(pool, too_long, "default"))
+        self.assertFalse(self._accepts(lease, too_long, settings=settings))
+        self.assertFalse(self._accepts(lease, at_cap))
+        self.assertFalse(self._accepts({**lease, "end_at": None}, at_cap, settings=settings))
+
+    def test_elastic_wall_time_accounts_for_step_rounding_and_margin(self) -> None:
+        settings = _settings(time_limit_seconds=480, time_margin_seconds=120)
+        pool = settings.pools[0]
+        request = _request(time_limit=301)
+        self.assertTrue(pool_accepts(pool, request, "default"))
+        almost_expired = _running_lease(kind="elastic", pool="h100", remaining=479)
+        self.assertFalse(self._accepts(almost_expired, request, settings=settings))
+        shorter_pool = _settings(time_limit_seconds=479, time_margin_seconds=120).pools[0]
+        self.assertFalse(pool_accepts(shorter_pool, request, "default"))
+
 
 class LeasePlannerTests(unittest.TestCase):
     def _plan(
@@ -195,7 +220,7 @@ class LeasePlannerTests(unittest.TestCase):
     def test_demand_is_packed_into_as_few_new_leases_as_fit(self) -> None:
         demand = [LeaseDemand(f"job-{index}", "default", _request(gpus=2)) for index in range(3)]
         plan = self._plan(_settings(max_leases=4, max_pending_leases=4), {}, demand)
-        self.assertEqual(("h100", "h100"), plan.submit)
+        self.assertEqual((("h100", "job-0"), ("h100", "job-2")), plan.submit)
         self.assertEqual((), plan.unplaced)
 
     def test_pending_lease_absorbs_demand_before_new_requests(self) -> None:
@@ -226,7 +251,7 @@ class LeasePlannerTests(unittest.TestCase):
         )
         limited = lease_settings_from_dict({"v": 1, "max_total_gpus": 8, "pools": [POOL]})
         self.assertEqual((), self._plan(limited, {}, demand, committed_gpus=6).submit)
-        self.assertEqual(("h100",), self._plan(limited, {}, demand, committed_gpus=4).submit)
+        self.assertEqual((("h100", "job"),), self._plan(limited, {}, demand, committed_gpus=4).submit)
 
     def test_limit_blocked_pending_lease_is_withdrawn_and_pool_backs_off(self) -> None:
         pending = {
@@ -261,6 +286,46 @@ class LeasePlannerTests(unittest.TestCase):
         self.assertEqual(
             (("lease-p", "start_too_late"),), self._plan(settings, settled, demand).cancel
         )
+
+    def test_pending_start_window_expires_even_without_an_estimate(self) -> None:
+        lease = {
+            "lease_id": "lease-p",
+            "kind": "elastic",
+            "pool": "h100",
+            "state": "pending",
+            "pending_reason": "Priority",
+            "submitted_at": format_time(NOW - 600),
+        }
+        settings = _settings(start_within_seconds=600)
+        demand = [LeaseDemand("job", "default", _request())]
+        plan = self._plan(settings, {"lease-p": lease}, demand)
+        self.assertEqual((("lease-p", "start_too_late"),), plan.cancel)
+        self.assertEqual((("h100", "start_too_late"),), plan.backoff)
+
+    def test_releasing_leases_still_count_against_pool_budgets(self) -> None:
+        lease = _running_lease(kind="elastic", pool="h100")
+        demand = [LeaseDemand("job", "default", _request())]
+        settings = _settings(idle_release_seconds=0)
+        leases = {"lease-a": lease}
+        idle = self._plan(settings, leases, demand, idle_since={"lease-a": NOW})
+        self.assertEqual((("lease-a", "idle"),), idle.release)
+        self.assertEqual((), idle.submit)
+        leases["lease-a"] = {**lease, "state": "releasing"}
+        self.assertEqual((), self._plan(settings, leases, demand).submit)
+        # The same applies to the pending budget when Slurm has not yet started the lease.
+        self.assertEqual((), self._plan(_settings(max_leases=2), leases, demand).submit)
+        leases["lease-a"]["state"] = "ended"
+        self.assertEqual((("h100", "job"),), self._plan(settings, leases, demand).submit)
+
+    def test_memory_limits_eight_sampling_workers_per_node(self) -> None:
+        demand = [
+            LeaseDemand(f"sample-{i}", "default", ResourceRequest(1, 1, 14, 128, 3600))
+            for i in range(8)
+        ]
+        settings = _settings(gpus_per_node=8, cpus_per_node=112, memory_gb_per_node=768)
+        self.assertEqual(("sample-6", "sample-7"), self._plan(settings, {}, demand).unplaced)
+        settings = _settings(gpus_per_node=8, cpus_per_node=112, memory_gb_per_node=1280)
+        self.assertEqual((), self._plan(settings, {}, demand).unplaced)
 
     def test_idle_and_expiring_running_leases_are_released(self) -> None:
         settings = _settings(idle_release_seconds=300)
@@ -873,6 +938,46 @@ class HubControllerTests(unittest.TestCase):
                 self.assertEqual(lease["lease_id"], controller.state["jobs"]["burst"]["lease_id"])
             finally:
                 controller.journal.close()
+
+    def test_restart_without_pools_finds_and_releases_an_uncertain_submission(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "queue"
+            settings = _settings()
+            _write_hub_queue(root, [_queued_job(root, "burst", time_limit=3600)])
+            controller = _hub(root, settings)
+            try:
+                with (
+                    mock.patch("scruffy.lease_runtime.user_jobs", return_value=()),
+                    mock.patch("scruffy.lease_runtime.submit_lease", side_effect=TimeoutError),
+                    group_commit(controller),
+                ):
+                    observe_leases(controller)
+                    plan_and_apply_leases(controller)
+                (lease_id,) = controller.state["leases"]
+                self.assertEqual("requested", controller.state["leases"][lease_id]["state"])
+            finally:
+                controller.journal.close()
+
+            restarted = _hub(root)
+            try:
+                with (
+                    mock.patch(
+                        "scruffy.lease_runtime.user_jobs",
+                        return_value=(_observation("7001", lease_id),),
+                    ),
+                    mock.patch("scruffy.lease_runtime.discover_slurm_allocation") as discover,
+                    mock.patch("scruffy.lease_runtime.submit_lease") as submit,
+                    mock.patch("scruffy.lease_runtime.cancel_lease") as cancel,
+                    group_commit(restarted),
+                ):
+                    observe_leases(restarted)
+                    plan_and_apply_leases(restarted)
+                submit.assert_not_called()
+                discover.assert_not_called()
+                cancel.assert_called_once_with("7001")
+                self.assertEqual("pool_disabled", restarted.state["leases"][lease_id]["release_reason"])
+            finally:
+                restarted.journal.close()
 
 
 if __name__ == "__main__":

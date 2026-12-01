@@ -358,6 +358,7 @@ def lease_summary(state: dict[str, Any], now: datetime | None = None) -> dict[st
             lease_view(lease, current) for lease in ended[:RECENT_ENDED_LEASES]
         ],
         "pools": copy.deepcopy(pools) if isinstance(pools, dict) else {},
+        "autoscale": copy.deepcopy(state.get("lease_autoscale")),
     }
 
 
@@ -416,6 +417,7 @@ def resource_view(state: dict[str, Any]) -> dict[str, Any]:
         "lease_totals": leases["totals"],
         "leases": leases["live"],
         "lease_pools": leases["pools"],
+        "lease_autoscale": leases["autoscale"],
     }
 
 

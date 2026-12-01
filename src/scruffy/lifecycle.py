@@ -456,6 +456,9 @@ def _launch_arguments(
 ) -> tuple[list[str], dict[str, str] | None]:
     if controller.launcher == "slurm":
         binding = job.get("gpu_binding")
+        elastic = assignment.lease_id is not None and (
+            _lease_record(controller, assignment.lease_id).get("kind") == "elastic"
+        )
         exact_gpu_binding = (
             binding == "exact"
             if binding is not None
@@ -472,6 +475,7 @@ def _launch_arguments(
                 gpus_per_node=assignment.request.gpus_per_node,
                 cpus_per_node=assignment.request.cpus_per_node,
                 memory_gb_per_node=assignment.request.memory_gb_per_node,
+                time_limit_seconds=assignment.request.time_limit_seconds if elastic else None,
                 gpu_ids_per_node=(
                     [item.gpu_ids for item in assignment.reservations]
                     if exact_gpu_binding
@@ -708,8 +712,9 @@ class PlacementTarget:
 def placement_targets(controller: Controller) -> list[PlacementTarget]:
     """Return the primary allocation, then running leases, in preference order.
 
-    Leases with the least remaining time come first so that long leases stay
-    free for long jobs; an untimed attached lease comes last.
+    Use attached leases before elastic ones. Within elastic capacity, prefer
+    leases already running work so idle leases can go back to Slurm. Within
+    each group, try soonest-ending leases first.
     """
 
     health = controller.state.get("gpu_health") or {}
@@ -743,21 +748,22 @@ def placement_targets(controller: Controller) -> list[PlacementTarget]:
         if not inventory:
             continue
         remaining = lease_remaining_seconds(lease, now)
+        assignments = active_assignments(controller.state, lease_id)
+        tier = 0 if lease.get("kind") == "attached" else (1 if assignments else 2)
+        priority = (tier, remaining is None, remaining or 0.0, lease_id)
         leases.append(
             (
-                remaining is None,
-                remaining or 0.0,
-                lease_id,
+                priority,
                 PlacementTarget(
                     lease_id,
                     inventory,
-                    active_assignments(controller.state, lease_id),
+                    assignments,
                     {node.name: node.gpu_ids for node in inventory if node.name in quarantined},
                     lease=lease,
                 ),
             )
         )
-    targets.extend(item[3] for item in sorted(leases, key=lambda item: item[:3]))
+    targets.extend(target for _, target in sorted(leases, key=lambda item: item[0]))
     return targets
 
 

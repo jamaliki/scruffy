@@ -949,14 +949,9 @@ and dashboard show leases alongside the primary allocation.
 - **Elastic leases** come from the main cluster when it has room. Describe the
   shapes Scruffy may request in a pools file (see
   [`examples/pools.json`](examples/pools.json)) and start the controller with
-  `--pools`. Queued work that fits nowhere is packed into `sbatch` lease
-  requests, within each pool's `max_leases`, `max_pending_leases`, and
-  `max_gpus` and the file's `max_total_gpus`. That last limit counts every GPU
-  you hold or have pending in Slurm. A pending lease blocked by your own QOS or
-  association limit (`QOSMax…`, `AssocGrp…`) is withdrawn, and its pool backs
-  off for `backoff_seconds`. With `start_within_seconds`, Scruffy also asks
-  `sbatch --test-only` for an estimated start and skips requests that would
-  wait too long. Leases idle for `idle_release_seconds` are cancelled.
+  `--pools`. Scruffy requests leases for ready work that cannot run on
+  existing capacity. A timed CPU staging task can request a GPU lease while
+  its GPU dependents wait for it.
 - **Hub mode** runs a controller that owns no allocation at all, for example on
   a login or service node, and uses only leases:
 
@@ -964,12 +959,56 @@ and dashboard show leases alongside the primary allocation.
   scruffy --root "$SCRUFFY_ROOT" serve --hub --pools pools.json
   ```
 
+### Opt in to short leases
+
+Copy [`examples/pools.json`](examples/pools.json). Set `projects` to the
+projects that may use extra capacity, and check the partition, job QoS, GPU
+type, and Slurm limits before enabling the file. The example permits up to
+two one-node leases with eight H100s, 112 CPUs, and 1,280 GiB each. Each lease
+lasts at most three hours and accepts jobs of at most one hour. The 48-GPU
+limit counts running and pending Slurm jobs across the user account. It
+matches six eight-GPU nodes in this example; Slurm still enforces its own node
+and account limits.
+
+```bash
+scruffy --root "$SCRUFFY_ROOT" serve --pools /shared/config/pools.json
+```
+
+Without `--pools`, Scruffy never requests leases. The controller reads the file
+at startup. To change the policy on an existing queue, plan a restart in the
+same allocation, inspect the recovered jobs while launches are paused, then
+run `scruffy resume`. If the new config removes a pool, its leases stop
+accepting new jobs and return to Slurm after their last job finishes.
+
+For each job, Scruffy tries the primary and attached holds before elastic
+capacity, unless a valid `inherit_slot` hand-off applies. It reuses busy
+elastic leases before idle ones when both fit the job. The example returns
+an elastic lease after 60 seconds with no active jobs.
+`idle_release_seconds` sets that interval; `0` releases an empty lease on the
+next autoscaler pass. Scruffy never cancels the primary or attached holds.
+On an orderly shutdown, Scruffy returns idle elastic leases and leaves active
+steps for restart recovery.
+
+With `start_within_seconds`, Scruffy checks the expected start with
+`sbatch --test-only` and withdraws pending leases that miss the window.
+Slurm QoS or association denials also withdraw a pending lease and back off
+the pool for `backoff_seconds`. Scruffy counts a releasing lease against
+the pool's `max_leases` and `max_gpus` until Slurm confirms it ended.
+Use `scruffy leases` to see the job that triggered a request, the GPU budget,
+and reasons for pending, releasing, and backed-off capacity. The autoscale
+view separates queued jobs that fit no pool from jobs that fit but exceed
+the available lease budget.
+
 Time limits decide where work may run. A job with `--time-limit-seconds` fits
 a lease only if it can finish, plus the pool's `time_margin_seconds`, before
-the lease ends. An untimed job may run on the primary allocation or on an
+the lease ends. An elastic pool can also set `max_job_time_seconds` to keep
+long jobs on the primary or attached holds. Elastic workers have a
+[Slurm step time limit](https://slurm.schedmd.com/srun.html) rounded up to the
+next minute, so Slurm can enforce a limit even if the controller stops.
+Scruffy still enforces the requested limit in seconds while it runs.
+An untimed job may run on the primary allocation or on an
 attached lease with more than `--drain-before-end-seconds` left, but never on
-an elastic lease. Give burstable work a time limit. A multi-node job must fit
-within one allocation.
+an elastic lease. A multi-node job must fit within one allocation.
 
 When a lease ends under running work, a step that Slurm accounting reports
 `COMPLETED` keeps its exit code, and every other job becomes `lost` with reason
