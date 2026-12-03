@@ -645,6 +645,7 @@ _ARCHIVED_JOB_FIELDS = (
     "predecessor_job_id",
     "successor_job_id",
     "retry_reason",
+    "retry_lease_id",
     "retry_exhausted",
     "retry_exhausted_reason",
     "retry_exhausted_at",

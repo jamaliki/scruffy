@@ -593,7 +593,10 @@ def _lease_demand(controller: Controller) -> list[LeaseDemand]:
     jobs = controller.state["jobs"]
     usage = project_gpu_usage(jobs.values())
     queued = sorted(
-        (job for job in jobs.values() if job["state"] == "queued" and not is_system_job(job)),
+        (
+            job for job in jobs.values()
+            if job["state"] == "queued" and not is_system_job(job) and "retry_lease_id" not in job
+        ),
         key=lambda job: queue_priority_key(job, usage),
     )
     return [

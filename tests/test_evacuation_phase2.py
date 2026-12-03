@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
 import signal
@@ -25,17 +26,22 @@ from scruffy.client import (
 )
 from scruffy.controller import (
     _advance_evacuation,
+    _apply_tick,
     _begin_evacuation,
     _ingest_commands,
     _ingest_reports,
     _initialize_controller,
 )
+from scruffy.lease_runtime import _lease_demand
+from scruffy.leases import format_time
+from scruffy.lifecycle import schedule
 from scruffy.models import Assignment, NodeInventory, NodeReservation, ResourceRequest
 from scruffy.runtime import RunningProcess
 from scruffy.slurm import signal_step
 from scruffy.storage import (
     StorageError,
     list_commands,
+    load_state,
     read_events,
     record_command_receipt,
     remove_command,
@@ -49,6 +55,142 @@ POLICY = {
     "retry_on": ["evacuated"],
     "evacuation": {"signal": "USR1", "grace_seconds": 3},
 }
+
+
+class EvacuationHoldTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "queue"
+        self.controller = _initialize_controller(
+            root=self.root,
+            inventory=(NodeInventory("primary", (0,), 4, 8),),
+            launcher="local",
+            allocation_id="local",
+            slurm_job_id=None,
+            poll_interval=0.1,
+            cancel_grace=0,
+            gpu_health_mode="off",
+        )
+        self.addCleanup(self.controller.journal.close)
+        # Exercise Slurm placement without launching any Slurm commands.
+        self.controller.launcher = "slurm"
+        self.job = {
+            "id": "training",
+            "state": "running",
+            "project_id": "project-a",
+            "workflow_id": "flow",
+            "task_id": "train",
+            "argv": ["train"],
+            "cwd": temporary.name,
+            "request": ResourceRequest(1, 1, 1, 1, time_limit_seconds=600).to_dict(),
+            "recovery": POLICY,
+            "attempt": 1,
+        }
+        self.controller.state["jobs"][self.job["id"]] = self.job
+        for name, slurm_id, seconds in (("wrong", "101", 3600), ("destination", "102", 7200)):
+            self.controller.state["leases"][name] = {
+                "lease_id": name,
+                "kind": "attached",
+                "state": "running",
+                "slurm_job_id": slurm_id,
+                "end_at": format_time(time.time() + seconds),
+                "inventory": [NodeInventory(name, (0,), 4, 8).to_dict()],
+            }
+
+    def test_retry_pin_survives_snapshot_and_overrides_primary_and_handoff(self) -> None:
+        request_evacuation(
+            self.root, job_id="training", request_id="move", retry_on_hold="102",
+            resume_after=True,
+        )
+        _ingest_commands(self.controller)
+        operation = self.controller.state["evacuation"]
+        self.assertEqual("destination", operation["retry_lease_id"])
+        self.assertTrue(self.controller.state["draining"])
+        operation["targets"]["training"]["outcome"] = "checkpointed"
+        self.job.update(state="failed", reason="evacuated")
+        _advance_evacuation(self.controller)
+        operation = wait_for_evacuation(self.root, "move", timeout=0)
+        retry_id = operation["targets"]["training"]["successor_job_id"]
+        self.controller.state = load_state(self.root)
+        retry = self.controller.state["jobs"][retry_id]
+        self.assertEqual("destination", retry["retry_lease_id"])
+        self.assertEqual(self.job["request"], retry["request"])
+        with (self.root / retry["provenance"]["request"]).open() as stream:
+            self.assertEqual("destination", json.load(stream)["job"]["retry_lease_id"])
+        self.assertEqual([], _lease_demand(self.controller))
+        retry["handoff"] = {
+            "lease_id": None,
+            "nodes": ["primary"],
+            "until": format_time(time.time() + 60),
+        }
+        with mock.patch(
+            "scruffy.lifecycle.start_job", side_effect=RuntimeError("stop test")
+        ) as start:
+            with self.assertRaisesRegex(RuntimeError, "stop test"):
+                schedule(self.controller)
+        self.assertEqual("destination", start.call_args.args[2].lease_id)
+
+        self.controller.state["leases"]["destination"]["state"] = "ended"
+        with mock.patch("scruffy.lifecycle.start_job") as start:
+            schedule(self.controller)
+        start.assert_not_called()
+        self.assertEqual("queued", retry["state"])
+
+    def test_ineligible_hold_is_rejected_without_draining_or_signalling(self) -> None:
+        destination = self.controller.state["leases"]["destination"]
+        for hold, override in (
+            ("999", {}),
+            ("102", {"projects": ["another-project"]}),
+            ("102", {"end_at": format_time(time.time() + 60)}),
+            ("102", {"state": "releasing"}),
+        ):
+            with self.subTest(hold=hold, override=override), mock.patch.dict(destination, override):
+                request = request_evacuation(self.root, job_id="training", retry_on_hold=hold)
+                with mock.patch("scruffy.controller.signal_step") as signal_step:
+                    _ingest_commands(self.controller)
+                    _advance_evacuation(self.controller)
+                outcome = wait_for_evacuation(self.root, request["request_id"], timeout=0)
+                self.assertEqual("rejected", outcome["state"])
+                self.assertIn(f"attached hold {hold} cannot run", outcome["reason"])
+                self.assertFalse(self.controller.state["draining"])
+                signal_step.assert_not_called()
+
+    def test_requires_a_single_job_and_numeric_hold(self) -> None:
+        for scope in ({}, {"job_id": "training", "retry_on_hold": "gpu-12"}):
+            arguments = {"retry_on_hold": "102", **scope}
+            with self.assertRaisesRegex(ValueError, "single job and a numeric Slurm job ID"):
+                request_evacuation(self.root, **arguments)
+        self.assertEqual([], list_commands(self.root))
+
+    def test_old_controller_ack_does_not_look_like_an_evacuation(self) -> None:
+        request = request_evacuation(self.root, job_id="training", retry_on_hold="102")
+        (source, command), = list_commands(self.root)
+        self.assertEqual("evacuate_to_hold", command["kind"])
+        # Older controllers reject an unknown kind and write a plain receipt.
+        record_command_receipt(self.root, command)
+        remove_command(source)
+        outcome = wait_for_evacuation(self.root, request["request_id"], timeout=0)
+        self.assertEqual("rejected", outcome["state"])
+        self.assertIn("does not support", outcome["reason"])
+
+    def test_completed_move_does_not_reopen_queue_after_scheduled_drain(self) -> None:
+        request_evacuation(
+            self.root, job_id="training", request_id="late", retry_on_hold="102",
+            resume_after=True,
+        )
+        _ingest_commands(self.controller)
+        state = self.controller.state
+        state["evacuation"]["targets"]["training"]["outcome"] = "checkpointed"
+        state["allocation"]["automatic_drain_at"] = format_time(time.time() - 60)
+        self.job.update(state="failed", reason="evacuated")
+        with mock.patch("scruffy.controller.observe_leases"):
+            _apply_tick(self.controller)
+        operation = wait_for_evacuation(self.root, "late", timeout=0)
+        self.assertEqual("complete", operation["state"])
+        self.assertTrue(self.controller.state["draining"])
+
+
 def _controller_worker(root: str, workspace: str) -> None:
     try:
         from scruffy.controller import run_controller

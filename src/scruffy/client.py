@@ -537,6 +537,7 @@ def request_evacuation(
     resume_after: bool = False,
     after_task: str | None = None,
     after_artifact: str | None = None,
+    retry_on_hold: str | None = None,
 ) -> dict[str, Any]:
     """Durably request one scoped allocation evacuation."""
 
@@ -570,6 +571,14 @@ def request_evacuation(
         raise ValueError("request_id must be a non-empty path-safe string")
     if not isinstance(resume_after, bool):
         raise TypeError("resume_after must be a boolean")
+    if retry_on_hold is not None and (
+        job_id is None
+        or not isinstance(retry_on_hold, str)
+        or not retry_on_hold.isascii()
+        or not retry_on_hold.isdecimal()
+    ):
+        raise ValueError("retry_on_hold requires a single job and a numeric Slurm job ID")
+    destination = {"retry_on_hold": retry_on_hold} if retry_on_hold is not None else {}
     trigger = None
     if after_task is not None and after_artifact is not None:
         if (
@@ -590,10 +599,11 @@ def request_evacuation(
     submit_command(
         root,
         {
-            "kind": "evacuate",
+            "kind": "evacuate_to_hold" if destination else "evacuate",
             "request_id": request_id,
             "scope": scope,
             "resume_after": resume_after,
+            **destination,
             **({"trigger": trigger} if trigger is not None else {}),
         },
     )
@@ -602,6 +612,7 @@ def request_evacuation(
         "state": "evacuation_requested",
         "scope": scope,
         "resume_after": resume_after,
+        **destination,
         **({"trigger": trigger} if trigger is not None else {}),
     }
 
@@ -654,7 +665,7 @@ def cancel_evacuation(
 def wait_for_evacuation(
     root: Path, request_id: str, *, timeout: float | None = None
 ) -> dict[str, Any]:
-    """Wait for one evacuation request to reach a terminal operation state."""
+    """Wait for a terminal evacuation outcome or command rejection."""
 
     if not isinstance(request_id, str) or not request_id:
         raise ValueError("request_id must be a non-empty string")
@@ -706,6 +717,22 @@ def wait_for_evacuation(
                 "cancelled",
             }:
                 return previous
+        if not isinstance(evacuation, dict) or evacuation.get("request_id") != request_id:
+            receipt = command_receipt(root, request_id)
+            outcome = receipt.get("outcome") if receipt else None
+            if isinstance(outcome, dict) and outcome.get("state") == "rejected":
+                return {"request_id": request_id, **outcome}
+            command = receipt.get("command") if receipt else None
+            if (
+                outcome is None
+                and isinstance(command, dict)
+                and command.get("kind") == "evacuate_to_hold"
+            ):
+                return {
+                    "request_id": request_id,
+                    "state": "rejected",
+                    "reason": "the controller does not support evacuation to a specific hold",
+                }
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(f"timed out waiting for evacuation {request_id}")
         time.sleep(0.2)

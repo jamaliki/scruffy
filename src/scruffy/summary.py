@@ -84,6 +84,7 @@ def job_view(job: dict[str, Any], now: datetime | None = None) -> dict[str, Any]
         "predecessor_job_id": job.get("predecessor_job_id"),
         "successor_job_id": job.get("successor_job_id"),
         "retry_reason": job.get("retry_reason"),
+        **({"retry_lease_id": job["retry_lease_id"]} if "retry_lease_id" in job else {}),
         "retry_exhausted": bool(job.get("retry_exhausted", False)),
         "retry_exhausted_reason": job.get("retry_exhausted_reason"),
         "needs": list(job.get("needs") or []),
@@ -249,6 +250,8 @@ def scheduler_explanation(state: dict[str, Any]) -> dict[str, Any]:
     ]
 
     def fits(job: dict[str, Any]) -> bool:
+        if "retry_lease_id" in job:
+            return False  # These free nodes describe the primary allocation.
         try:
             request = ResourceRequest.from_dict(job["request"])
         except (KeyError, ValueError):

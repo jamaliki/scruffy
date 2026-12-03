@@ -808,6 +808,8 @@ def _slot_handoff_choice(
         )
         if target is None:
             continue
+        if image.get("retry_lease_id") not in (None, target.lease_id):
+            continue
         request = ResourceRequest.from_dict(image["request"])
         if target.lease is not None and not lease_accepts(
             target.lease,
@@ -860,6 +862,11 @@ def schedule(controller: Controller) -> None:
         ]
         priority = {job.job_id: index for index, job in enumerate(queued)}
         system = {image["id"] for image in queued_images if is_system_job(image)}
+        pinned = {
+            image["id"]: image["retry_lease_id"]
+            for image in queued_images
+            if "retry_lease_id" in image
+        }
         # While a GPU hold searches for its device, that node's free GPUs are
         # kept for the hold's sentinels (see gpu_holds).
         searching = searching_hold_nodes(controller.state.get("gpu_health") or {})
@@ -877,12 +884,15 @@ def schedule(controller: Controller) -> None:
             limit = len(queued) if best is None else best[0]
             if target.lease is None:
                 candidates = queued[:limit]
+                if pinned:
+                    candidates = [job for job in candidates if job.job_id not in pinned]
             else:
                 # System jobs hold devices of the primary allocation only.
                 candidates = [
                     queued_job
                     for queued_job, image in zip(queued[:limit], queued_images[:limit])
                     if queued_job.job_id not in system
+                    and pinned.get(queued_job.job_id) in (None, target.lease_id)
                     and lease_accepts(
                         target.lease,
                         queued_job.request,

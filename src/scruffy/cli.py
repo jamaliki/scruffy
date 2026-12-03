@@ -692,6 +692,7 @@ def _evacuate(arguments: argparse.Namespace) -> int:
         resume_after=arguments.resume_after,
         after_task=arguments.after_task,
         after_artifact=arguments.after_artifact,
+        retry_on_hold=arguments.retry_on_hold,
     )
     if not arguments.wait:
         _json(request)
@@ -1265,6 +1266,11 @@ def build_parser() -> argparse.ArgumentParser:
     evacuate.add_argument("--workflow", dest="workflow_id", help="select one workflow within --project")
     evacuate.add_argument("--after-task", help="arm until this workflow task publishes the exact artifact")
     evacuate.add_argument("--after-artifact", help="arm until this exact artifact ID is published")
+    evacuate.add_argument(
+        "--retry-on-hold",
+        metavar="SLURM_JOB_ID",
+        help="with --job, restrict its retry to a running attached hold",
+    )
     evacuate.add_argument("--request-id", help="stable evacuation idempotency key")
     evacuate.add_argument("--wait", action="store_true", help="wait for complete or partial outcome")
     evacuate.add_argument("--timeout", type=float, help="bound --wait in seconds")

@@ -74,6 +74,7 @@ def write_request_record(root: Path, job: dict[str, Any]) -> Path:
                 "recovery",
                 "predecessor_job_id",
                 "retry_reason",
+                "retry_lease_id",
             )
             if key in job and job[key] is not None
         },

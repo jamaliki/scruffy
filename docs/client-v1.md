@@ -233,7 +233,7 @@ directory, are rejected and permanently consume that ID.
 ```text
 scruffy --root ROOT evacuate [--job ID | --project ID [--workflow ID]] \
   [--after-task TASK --after-artifact ARTIFACT] [--request-id ID] [--wait] \
-  [--timeout SECONDS] [--resume-after]
+  [--timeout SECONDS] [--resume-after] [--retry-on-hold SLURM_JOB_ID]
 ```
 
 The scope selects running jobs only. The controller first disables new
@@ -268,6 +268,19 @@ Timeout never kills a target automatically. `--wait` is bounded by the target
 grace deadline and succeeds only for `complete`; `--resume-after` clears the
 drain only after every target completes or queues a retry. Partial operations
 remain drained and return nonzero.
+
+To move a single job from the primary allocation to a running attached hold,
+use `scruffy evacuate --job ID --retry-on-hold SLURM_JOB_ID --resume-after --wait`.
+Before draining or signalling, the controller checks that the job can retry and
+that its existing resource request, project scope, and time limit fit the hold.
+The retry can launch only on that lease, even if another allocation has room.
+If the hold stops accepting work before placement, the retry stays queued;
+cancel it and submit a new attempt if you need to change its destination.
+This pin applies to the evacuation retry only, not to later recovery attempts.
+`--wait` reports rejection or retry admission; use `scruffy status` to verify
+the retry actually launched. The allocation's scheduled drain still applies.
+Both the client and controller must support this option; an older controller
+rejects the command without signalling. Python callers pass `retry_on_hold`.
 
 An evacuation may be armed before its workflow exists with the paired
 `--after-task TASK --after-artifact ARTIFACT` options. They require project and
@@ -359,10 +372,9 @@ Workflow tasks may opt into the strict recovery object below; its
 }
 ```
 
-The object has no extension fields. `signal` is currently restricted to
-`USR1`; `evacuated` is persisted for the next evacuation phase but is not
-automatically retried in this release. Wave 1 automatically creates one
-replay-safe successor only for `allocation_replaced`,
+The object has no extension fields. `signal` is restricted to `USR1`.
+Recovery from a verified evacuation is described above. Outside an evacuation,
+Scruffy automatically creates one replay-safe successor only for `allocation_replaced`,
 `allocation_incarnation_changed`, and `lease_ended` (the attempt's lease
 allocation ended under it), preserving argv, cwd, environment, resource,
 dependency, artifact, and recovery declarations. Only the attempt's own

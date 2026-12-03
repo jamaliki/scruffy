@@ -33,6 +33,7 @@ from .health_worker import health_worker_release_sha256 as _health_worker_releas
 from .lease_runtime import (
     advance_releases,
     attach_lease,
+    find_lease,
     lease_command_outcome,
     observe_leases,
     plan_and_apply_leases,
@@ -877,9 +878,15 @@ def _admit_recovery_successor(
     queue_order: int,
     prospective: dict[str, dict[str, Any]],
     reason: str,
+    *,
+    retry_lease_id: str | None = None,
 ) -> None:
     spec = _recovery_successor_spec(predecessor, successor_id, request_id)
+    if retry_lease_id is not None:
+        spec["retry_lease_id"] = retry_lease_id
     successor = job_from_spec(spec, queue_order)
+    if retry_lease_id is not None:
+        successor["retry_lease_id"] = retry_lease_id
     successor.update(
         {
             "attempt": attempt,
@@ -1016,6 +1023,16 @@ def _evacuation_request(
     }
     if trigger is not None:
         request["trigger"] = trigger
+    if command.get("kind") == "evacuate_to_hold":
+        hold = command.get("retry_on_hold")
+        if (
+            "job_id" not in scope
+            or not isinstance(hold, str)
+            or not hold.isascii()
+            or not hold.isdecimal()
+        ):
+            raise ValueError("retry_on_hold requires a single job and a numeric Slurm job ID")
+        request["retry_on_hold"] = hold
     return request_id, request, resume_after
 
 
@@ -1318,6 +1335,32 @@ def _activate_armed_evacuation(controller: Controller) -> None:
     _evacuation_emit(controller, active, request, "evacuation.requested")
 
 
+def _evacuation_destination(controller: Controller, request: dict[str, Any]) -> dict[str, str]:
+    hold = request.get("retry_on_hold")
+    if hold is None:
+        return {}
+    job = controller.state["jobs"][request["scope"]["job_id"]]
+    if job.get("state") != "running" or job_lease_id(job) is not None or is_system_job(job):
+        raise ValueError("the evacuation target must be running on the primary allocation")
+    retry = {**job, "state": "failed", "reason": "evacuated"}
+    if _recovery_candidate(retry) is None:
+        raise ValueError("the evacuation target cannot retry")
+    lease = find_lease(controller, hold)
+    if lease is None or lease.get("kind") != "attached" or not lease_accepts(
+        lease,
+        ResourceRequest.from_dict(job["request"]),
+        job_project(job),
+        time.time(),
+        settings=controller.lease_settings,
+        untimed_margin_seconds=controller.drain_before_end_seconds,
+    ):
+        raise ValueError(f"attached hold {hold} cannot run the evacuation retry")
+    view = controller.lease_steps.get(lease["lease_id"])
+    if view is not None and view.ended:
+        raise ValueError(f"attached hold {hold} has ended")
+    return {"retry_on_hold": hold, "retry_lease_id": lease["lease_id"]}
+
+
 def _begin_evacuation(
     controller: Controller,
     command: dict[str, Any],
@@ -1353,6 +1396,7 @@ def _begin_evacuation(
     scope = request["scope"]
     if "job_id" in scope and scope["job_id"] not in controller.state["jobs"]:
         raise KeyError(f"unknown job {scope['job_id']}")
+    destination = _evacuation_destination(controller, request)
     requested_at = utc_now()
     if request.get("trigger") is not None:
         evacuation = {
@@ -1378,6 +1422,7 @@ def _begin_evacuation(
         "automatic": automatic,
         "requested_at": requested_at,
         "targets": _evacuation_targets(controller, request_id, scope, requested_at),
+        **destination,
     }
     # Draining is part of the request transaction and precedes target
     # selection/signalling.  Running jobs retain their assignments.
@@ -1585,6 +1630,7 @@ def _evacuation_target_terminal(
                 next_order + 1,
                 dict(controller.state["jobs"]),
                 "evacuated",
+                retry_lease_id=evacuation.get("retry_lease_id"),
             )
         _link_recovery_predecessor(controller, job, successor_id, "evacuated")
         target.update({"outcome": "retry_queued", "successor_job_id": successor_id})
@@ -2256,7 +2302,11 @@ def _initial_job_event(
     if job.get("state") == "rejected":
         return "job.rejected"
     request = ResourceRequest.from_dict(job["request"])
-    fit_error = _request_fit_error(controller, request, job_project(job))
+    # A targeted retry was validated before evacuation. If its lease is no
+    # longer available, admit the retry but leave placement to the scheduler.
+    fit_error = (
+        None if "retry_lease_id" in job else _request_fit_error(controller, request, job_project(job))
+    )
     if fit_error is not None:
         job["state"] = "rejected"
         job["finished_at"] = utc_now()
@@ -2965,6 +3015,20 @@ def _ingest_commands(
                 handled.append((source, command, attach_lease(controller, command)))
             elif command.get("kind") == "lease.release":
                 handled.append((source, command, release_lease(controller, command)))
+            elif command.get("kind") in {"evacuate", "evacuate_to_hold"}:
+                try:
+                    _begin_evacuation(controller, command)
+                    outcome = (
+                        {"state": "accepted"} if command["kind"] == "evacuate_to_hold" else None
+                    )
+                except (KeyError, StorageError, TypeError, ValueError) as exc:
+                    outcome = {"state": "rejected", "reason": str(exc)}
+                    emit(
+                        controller,
+                        "command.rejected",
+                        data={"request_id": command.get("request_id"), "reason": outcome["reason"]},
+                    )
+                handled.append((source, command, outcome))
             elif _apply_command(controller, command, stops):
                 handled.append((source, command, None))
         if stops:
@@ -3235,18 +3299,6 @@ def _apply_command(
                 "allocation.launches_resumed",
                 data={**data, "cleared_drain": was_draining},
             )
-    elif kind == "evacuate":
-        try:
-            _begin_evacuation(controller, command)
-        except (KeyError, StorageError, TypeError, ValueError) as exc:
-            emit(
-                controller,
-                "command.rejected",
-                data={
-                    "request_id": command.get("request_id"),
-                    "reason": str(exc),
-                },
-            )
     elif kind in {"evacuate_cancel", "evacuate-cancel"}:
         try:
             _evacuation_cancel(controller, command)
@@ -3411,6 +3463,13 @@ def _discard_journaled_commands(controller: Controller) -> None:
                 }
             elif command.get("kind") == "cancel_jobs":
                 outcome = {"state": "rejected", "reason": data.get("reason")}
+            elif (
+                command.get("kind") in {"evacuate", "evacuate_to_hold"}
+                and event.get("kind") == "command.rejected"
+            ):
+                outcome = {"state": "rejected", "reason": data.get("reason")}
+            elif command.get("kind") == "evacuate_to_hold":
+                outcome = {"state": "accepted"}
             elif command.get("kind") in {"lease.attach", "lease.release"}:
                 outcome = lease_command_outcome(event.get("kind"), data)
             else:
@@ -4039,6 +4098,9 @@ def _apply_tick(controller: Controller) -> None:
         # evidence without another report file being present.
         _activate_armed_evacuation(controller)
         _advance_evacuation(controller)
+        # An evacuation completing with --resume-after must not reopen the
+        # queue for one scheduling tick after the allocation's drain time.
+        _drain_for_deadline(controller)
         _refresh_dependencies(controller)
         compact_journal(controller, pinned=_pinned_terminal_job_ids(controller))
 
