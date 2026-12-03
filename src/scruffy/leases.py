@@ -41,6 +41,7 @@ LEASE_KINDS = frozenset({"attached", "elastic"})
 LIVE_LEASE_STATES = frozenset({"requested", "pending", "running", "releasing"})
 LEASE_STATES = LIVE_LEASE_STATES | {"ended"}
 PLACEABLE_LEASE_STATES = frozenset({"running"})
+HOLD_STEP_MARGIN_SECONDS = 120
 MAX_ENDED_LEASES = 100
 # A pending lease is only judged after Slurm has had time to evaluate it.
 PENDING_SETTLE_SECONDS = 60
@@ -475,7 +476,46 @@ def job_project_allowed(projects: Sequence[str] | None, project_id: str) -> bool
     return projects is None or project_id in projects
 
 
-def lease_accepts(
+def find_hold(state: Mapping[str, Any], selector: str) -> dict[str, Any] | None:
+    """Resolve a primary allocation or a lease without guessing by node name."""
+
+    primary = state.get("allocation") or {}
+    if primary and primary.get("mode") != "hub" and selector in (
+        "primary", primary.get("id"), primary.get("slurm_job_id")
+    ):
+        return primary
+    leases = state.get("leases", {})
+    if selector in leases:
+        return leases[selector]
+    matches = [lease for lease in leases.values() if lease.get("slurm_job_id") == selector]
+    return next((lease for lease in matches if is_live(lease)), matches[0] if matches else None)
+
+
+def hold_time_reason(
+    deadline: object, request: ResourceRequest, now: float, *, margin: float
+) -> str | None:
+    end = parse_time(deadline)
+    if end is None:
+        return None
+    remaining = end - now
+    limit = request.time_limit_seconds
+    if remaining <= 0 or (limit is None and remaining <= margin):
+        return "hold_ending"
+    if limit is not None and limit + HOLD_STEP_MARGIN_SECONDS > remaining:
+        return "insufficient_hold_time"
+    return None
+
+
+def primary_placement_reason(
+    allocation: Mapping[str, Any], request: ResourceRequest, now: float,
+) -> str | None:
+    drain_at = parse_time(allocation.get("automatic_drain_at"))
+    if allocation.get("placement_draining") or (drain_at is not None and now >= drain_at):
+        return "hold_draining"
+    return hold_time_reason(allocation.get("deadline_at"), request, now, margin=0)
+
+
+def lease_placement_reason(
     lease: Mapping[str, Any],
     request: ResourceRequest,
     project_id: str,
@@ -483,8 +523,8 @@ def lease_accepts(
     *,
     settings: LeaseSettings | None,
     untimed_margin_seconds: float,
-) -> bool:
-    """Return whether a job may ever be placed on one running lease.
+) -> str | None:
+    """Return the reason a lease cannot run the job, or None if eligible.
 
     A satellite lease accepts a timed job only if the job's limit plus a
     margin ends before the lease does. An untimed job may only use an attached
@@ -494,28 +534,39 @@ def lease_accepts(
     """
 
     if lease.get("state") not in PLACEABLE_LEASE_STATES or lease.get("draining"):
-        return False
+        return "hold_draining" if lease.get("draining") else "hold_not_running"
     pool = settings.pool(lease.get("pool")) if settings is not None else None
     allowed = lease.get("projects")
     if isinstance(allowed, list) and project_id not in allowed:
-        return False
+        return "project_scope"
     if pool is not None and not job_project_allowed(pool.projects, project_id):
-        return False
-    remaining = lease_remaining_seconds(lease, now)
+        return "project_scope"
     if lease.get("kind") == "elastic":
+        remaining = lease_remaining_seconds(lease, now)
         if pool is None or remaining is None or not pool.accepts_time_limit(
             request.time_limit_seconds, remaining
         ):
-            return False
-    elif request.time_limit_seconds is None:
-        if lease.get("kind") != "attached":
-            return False
-        if remaining is not None and remaining <= untimed_margin_seconds:
-            return False
-    elif remaining is not None and request.time_limit_seconds + 120 > remaining:
-        return False
+            return "insufficient_hold_time"
+    else:
+        reason = hold_time_reason(
+            lease.get("end_at"), request, now, margin=untimed_margin_seconds
+        )
+        if reason is not None:
+            return reason
+        if request.time_limit_seconds is None and lease.get("kind") != "attached":
+            return "time_limit_required"
     inventory = lease_inventory(lease)
-    return bool(inventory) and request_can_ever_fit(inventory, request)
+    return None if inventory and request_can_ever_fit(inventory, request) else "request_cannot_fit"
+
+
+def lease_accepts(
+    lease: Mapping[str, Any], request: ResourceRequest, project_id: str, now: float,
+    *, settings: LeaseSettings | None, untimed_margin_seconds: float,
+) -> bool:
+    return lease_placement_reason(
+        lease, request, project_id, now, settings=settings,
+        untimed_margin_seconds=untimed_margin_seconds,
+    ) is None
 
 
 def pool_accepts(pool: PoolConfig, request: ResourceRequest, project_id: str) -> bool:

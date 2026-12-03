@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .bulk import cancel_preview, cancel_selector
-from .leases import is_live
+from .hold_swap import swap_plan
+from .leases import is_live, lease_settings_from_dict
 from .models import (
     DEFAULT_PROJECT,
     TERMINAL_JOB_STATES,
@@ -513,6 +514,41 @@ def release_lease(
     return {"request_id": request_id, "state": "lease_release_requested", "lease_id": lease_id}
 
 
+def change_hold_placement(
+    root: Path, hold: str, *, draining: bool, request_id: str | None = None
+) -> dict[str, Any]:
+    if not isinstance(hold, str) or not hold.strip() or type(draining) is not bool:
+        raise ValueError("give a hold and a boolean drain flag")
+    stable = _lease_request_id(request_id)
+    request_id = submit_command(root, {
+        "kind": "hold.placement", "request_id": stable, "hold": hold, "draining": draining,
+    })
+    return {"request_id": request_id, "state": "hold_placement_requested", "hold": hold}
+
+
+def swap_holds(
+    root: Path, source: str, destination: str, *,
+    dry_run: bool = False, request_id: str | None = None,
+) -> dict[str, Any]:
+    """Preview or submit a durable hold swap using an existing or pending Slurm hold."""
+
+    if not isinstance(source, str) or not source.strip() or (
+        not isinstance(destination, str) or not destination.isascii() or not destination.isdecimal()
+    ):
+        raise ValueError("give a source hold and a numeric destination Slurm job ID")
+    if dry_run:
+        state = load_state(root)
+        configuration = (state.get("allocation") or {}).get("lease_settings")
+        settings = lease_settings_from_dict(configuration) if configuration else None
+        return {"dry_run": True, **swap_plan(state, source, destination, time.time(), settings=settings)}
+    stable = _lease_request_id(request_id)
+    request_id = submit_command(root, {
+        "kind": "lease.swap", "request_id": stable, "source_hold": source,
+        "retry_on_hold": destination,
+    })
+    return {"request_id": request_id, "state": "swap_requested"}
+
+
 def leases(root: Path) -> dict[str, Any]:
     """Return live leases, recent endings, pool backoff, and lease capacity."""
 
@@ -538,6 +574,7 @@ def request_evacuation(
     after_task: str | None = None,
     after_artifact: str | None = None,
     retry_on_hold: str | None = None,
+    source_hold: str | None = None,
 ) -> dict[str, Any]:
     """Durably request one scoped allocation evacuation."""
 
@@ -572,13 +609,18 @@ def request_evacuation(
     if not isinstance(resume_after, bool):
         raise TypeError("resume_after must be a boolean")
     if retry_on_hold is not None and (
-        job_id is None
+        (job_id is None and source_hold is None)
         or not isinstance(retry_on_hold, str)
         or not retry_on_hold.isascii()
         or not retry_on_hold.isdecimal()
     ):
-        raise ValueError("retry_on_hold requires a single job and a numeric Slurm job ID")
+        raise ValueError("retry_on_hold requires a single job or source hold and a numeric Slurm job ID")
+    if source_hold is not None and (
+        not isinstance(source_hold, str) or not source_hold.strip() or after_task or resume_after
+    ):
+        raise ValueError("hold evacuation cannot use --resume-after or a trigger")
     destination = {"retry_on_hold": retry_on_hold} if retry_on_hold is not None else {}
+    source = {"source_hold": source_hold} if source_hold is not None else {}
     trigger = None
     if after_task is not None and after_artifact is not None:
         if (
@@ -599,11 +641,12 @@ def request_evacuation(
     submit_command(
         root,
         {
-            "kind": "evacuate_to_hold" if destination else "evacuate",
+            "kind": "evacuate_hold" if source else ("evacuate_to_hold" if destination else "evacuate"),
             "request_id": request_id,
             "scope": scope,
             "resume_after": resume_after,
             **destination,
+            **source,
             **({"trigger": trigger} if trigger is not None else {}),
         },
     )
@@ -613,6 +656,7 @@ def request_evacuation(
         "scope": scope,
         "resume_after": resume_after,
         **destination,
+        **source,
         **({"trigger": trigger} if trigger is not None else {}),
     }
 
@@ -701,7 +745,7 @@ def wait_for_evacuation(
                             continue
                 if parsed:
                     discovered_deadline = max(parsed) + 1
-                elif evacuation.get("state") in {"requested", "armed"}:
+                elif evacuation.get("state") in {"requested", "armed", "awaiting_hold", "placing"}:
                     discovered_deadline = time.monotonic() + 60
                 else:
                     discovered_deadline = time.monotonic() + 1
@@ -726,12 +770,12 @@ def wait_for_evacuation(
             if (
                 outcome is None
                 and isinstance(command, dict)
-                and command.get("kind") == "evacuate_to_hold"
+                and command.get("kind") in {"evacuate_to_hold", "evacuate_hold", "lease.swap"}
             ):
                 return {
                     "request_id": request_id,
                     "state": "rejected",
-                    "reason": "the controller does not support evacuation to a specific hold",
+                    "reason": "the controller does not support this hold operation",
                 }
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(f"timed out waiting for evacuation {request_id}")

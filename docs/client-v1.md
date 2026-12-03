@@ -585,7 +585,7 @@ release an automatic quarantine and emits the same correlated health event. It
 rejects stale or failing evidence and never overrides an operator-owned
 quarantine; use `gpu-clear` for that explicit override.
 
-Drain disables new launches for the current allocation. Running jobs continue,
+Queue drain disables new launches on all holds. Running jobs continue,
 queued jobs remain durable, and controller restarts preserve the drain. A
 replacement allocation or an explicit `scruffy resume` clears it.
 
@@ -601,9 +601,49 @@ Slurm allocation adopts an existing queue root. Active jobs from the old
 allocation become `lost`; queued and blocked jobs are retained even when they do
 not fit the replacement inventory. `allocation.handover` summarizes the
 transition. New submissions continue to be validated against the live
-inventory. When Slurm publishes an allocation deadline, `serve` also drains 900
-seconds before it by default; configure the interval with
+inventory. When Slurm publishes a primary allocation deadline, `serve` drains
+the primary 900 seconds before it by default and keeps the leases open.
+Configure the interval with
 `--drain-before-end-seconds` or disable it with `0`.
+
+Use `lease drain HOLD --wait` and `lease resume HOLD --wait` to change
+placement on one hold. `HOLD` can be a lease ID, a Slurm job ID, or
+`primary`. These commands leave running jobs and any queue-wide drain
+unchanged. Their receipts report `drained`, `resumed`, or `rejected`.
+`evacuate --hold HOLD` drains only that hold and selects running jobs on
+it. With `--retry-on-hold SLURM_JOB_ID`, its checkpoint retries can launch
+only on that attached hold. For a scoped evacuation, use `lease resume`
+to reopen placement after the operation ends.
+
+`lease swap SOURCE REPLACEMENT --dry-run` reads the queue snapshot and
+returns the predicted jobs to move or leave on the source, and any
+replacement placement blockers. It does not query Slurm or create a
+command. A live swap takes the Slurm job ID of a dedicated replacement
+hold. It waits for a pending replacement without draining the source.
+Once the replacement can fit the retries, Scruffy stops new placement on
+the source and reserves the replacement for those retries until they
+start. Other holds keep launching jobs. The checkpoint protocol applies
+only to jobs configured to retry after evacuation. Jobs already
+finishing, jobs without that policy, and jobs whose time limit fits
+before the source deadline can finish on the source.
+
+Use a stable `--request-id` to retry the same swap request. `--wait` waits
+for the retries to start on the replacement, the remaining source work to
+finish, and an attached source to detach. A primary source stays drained.
+Scruffy does not cancel attached Slurm holds. A client timeout leaves the
+swap running; use `evacuate-cancel REQUEST_ID` to stop the operation. This
+does not undo checkpoints or retries that have already happened. Reopen
+the source separately with `lease resume` if it is still active. The two
+holds must overlap long enough for a checkpoint and retry.
+Scruffy accepts one evacuation or swap at a time per queue.
+
+For waiting jobs, `explain` reports each hold's remaining time, free GPUs,
+CPUs and memory, and the reason the job cannot currently fit there, if
+any. This is a snapshot of placement, independent of dependency readiness
+or a queue-wide pause. A timed job needs its time limit plus 120 seconds
+on the primary or an attached hold. Untimed jobs need an attached hold
+outside its ending margin or a primary outside its drain window.
+Elastic leases use the pool's time limits and margin.
 
 CLI exit conventions are:
 

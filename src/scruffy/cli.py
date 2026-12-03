@@ -16,6 +16,7 @@ from . import __version__
 from .bulk import CANCELLABLE_STATES
 from .client import (
     attach_lease,
+    change_hold_placement,
     cancel_evacuation,
     cancel_job,
     cancel_jobs,
@@ -39,6 +40,7 @@ from .client import (
     validate_workflow,
     wait_for_command,
     wait_for_evacuation,
+    swap_holds,
     wait_for_job,
 )
 from .controller import run_controller
@@ -310,6 +312,27 @@ def _lease_release(arguments: argparse.Namespace) -> int:
         _root(arguments), arguments.lease_id, request_id=arguments.request_id
     )
     return _lease_outcome(arguments, request, "releasing")
+
+
+def _hold_placement(arguments: argparse.Namespace) -> int:
+    request = change_hold_placement(
+        _root(arguments), arguments.hold, draining=arguments.draining,
+        request_id=arguments.request_id,
+    )
+    return _lease_outcome(arguments, request, "drained" if arguments.draining else "resumed")
+
+
+def _lease_swap(arguments: argparse.Namespace) -> int:
+    result = swap_holds(
+        _root(arguments), arguments.source, arguments.destination,
+        dry_run=arguments.dry_run, request_id=arguments.request_id,
+    )
+    if arguments.wait and not arguments.dry_run:
+        result = wait_for_evacuation(
+            _root(arguments), result["request_id"], timeout=arguments.timeout
+        )
+    _json(result)
+    return 1 if result.get("state") in {"partial", "cancelled", "rejected", "blocked"} else 0
 
 
 def _lease_ensure(arguments: argparse.Namespace) -> int:
@@ -693,6 +716,7 @@ def _evacuate(arguments: argparse.Namespace) -> int:
         after_task=arguments.after_task,
         after_artifact=arguments.after_artifact,
         retry_on_hold=arguments.retry_on_hold,
+        source_hold=arguments.hold,
     )
     if not arguments.wait:
         _json(request)
@@ -1075,6 +1099,22 @@ def build_parser() -> argparse.ArgumentParser:
     lease_release.add_argument("--wait", action="store_true", help="wait for the outcome")
     lease_release.add_argument("--timeout", type=float, help="bound --wait in seconds")
     lease_release.set_defaults(handler=_lease_release)
+    for name, draining in (("drain", True), ("resume", False)):
+        operation = lease_commands.add_parser(name, help=f"{name} placement on one hold")
+        operation.add_argument("hold", help="primary, lease ID, or Slurm job ID")
+        operation.add_argument("--request-id", help="stable retry identity")
+        operation.add_argument("--wait", action="store_true")
+        operation.add_argument("--timeout", type=float)
+        operation.set_defaults(handler=_hold_placement, draining=draining)
+    swap = lease_commands.add_parser("swap", help="move work to a replacement hold")
+    swap.add_argument("source", help="primary, lease ID, or Slurm job ID")
+    swap.add_argument("destination", metavar="SLURM_JOB_ID")
+    swap.add_argument("--request-id", help="stable retry identity")
+    swap_mode = swap.add_mutually_exclusive_group()
+    swap_mode.add_argument("--dry-run", action="store_true", help="show the plan without changing the queue")
+    swap_mode.add_argument("--wait", action="store_true", help="wait for retries and source detachment")
+    swap.add_argument("--timeout", type=float, default=900, help="bound --wait in seconds")
+    swap.set_defaults(handler=_lease_swap)
 
     gpus = commands.add_parser(
         "gpus", help="list GPU health, identity, and scheduler state"
@@ -1263,13 +1303,14 @@ def build_parser() -> argparse.ArgumentParser:
     scope = evacuate.add_mutually_exclusive_group()
     scope.add_argument("--job", dest="job_id", help="select one running job")
     scope.add_argument("--project", help="select a project")
+    evacuate.add_argument("--hold", help="drain and evacuate only this hold")
     evacuate.add_argument("--workflow", dest="workflow_id", help="select one workflow within --project")
     evacuate.add_argument("--after-task", help="arm until this workflow task publishes the exact artifact")
     evacuate.add_argument("--after-artifact", help="arm until this exact artifact ID is published")
     evacuate.add_argument(
         "--retry-on-hold",
         metavar="SLURM_JOB_ID",
-        help="with --job, restrict its retry to a running attached hold",
+        help="with --job or --hold, restrict retries to a running attached hold",
     )
     evacuate.add_argument("--request-id", help="stable evacuation idempotency key")
     evacuate.add_argument("--wait", action="store_true", help="wait for complete or partial outcome")

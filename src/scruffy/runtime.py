@@ -158,6 +158,7 @@ class Controller:
     lease_settings: LeaseSettings | None = None
     lease_steps: dict[str, LeaseSteps] = field(default_factory=dict)
     last_lease_observation: float = 0.0
+    last_swap_check: float = float("-inf")
     lease_observation_error: str | None = None
     lease_absences: dict[str, int] = field(default_factory=dict)
     lease_idle_since: dict[str, float] = field(default_factory=dict)

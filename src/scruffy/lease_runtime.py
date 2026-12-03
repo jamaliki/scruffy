@@ -21,6 +21,7 @@ from .leases import (
     LeaseDemand,
     LeaseSettings,
     PoolConfig,
+    find_hold,
     format_time,
     is_live,
     lease_gpus,
@@ -147,6 +148,42 @@ def find_lease(controller: Controller, target: object) -> dict[str, Any] | None:
     matches = [lease for lease in leases.values() if lease.get("slurm_job_id") == target]
     matches.sort(key=lambda lease: (not is_live(lease), str(lease.get("requested_at") or "")))
     return matches[0] if matches else None
+
+
+def set_hold_drain(
+    controller: Controller, hold: dict[str, Any], draining: bool, *, request_id: str | None = None
+) -> None:
+    """Change placement on one hold without changing the queue drain."""
+
+    data = {"request_id": request_id, "draining": draining}
+    if "lease_id" in hold:
+        hold["draining"] = draining
+        _emit_lease(controller, "lease.placement_changed", hold, **data)
+    else:
+        hold["placement_draining"] = draining
+        emit(controller, "allocation.placement_changed", data={**data, "id": hold["id"]})
+
+
+def change_hold_drain(controller: Controller, command: dict[str, Any]) -> dict[str, Any]:
+    selector = command.get("hold")
+    hold = find_hold(controller.state, selector) if isinstance(selector, str) else None
+    draining = command.get("draining")
+    evacuation = controller.state.get("evacuation") or {}
+    now = time.time()
+    cutoff = parse_time(hold.get("automatic_drain_at") or hold.get("end_at") or hold.get("deadline_at")) if hold else None
+    if (
+        hold is None or type(draining) is not bool
+        or ("lease_id" in hold and hold.get("state") != "running")
+        or (not draining and cutoff is not None and now >= cutoff)
+        or (not draining and evacuation.get("source_hold") is not None
+            and evacuation.get("state") in {"requested", "waiting", "signalling", "placing"}
+            and evacuation.get("source_lease_id") == hold.get("lease_id"))
+    ):
+        return _command_outcome(controller, "command.rejected", {
+            "request_id": command.get("request_id"), "reason": "hold cannot change placement",
+        })
+    set_hold_drain(controller, hold, draining, request_id=command["request_id"])
+    return {"state": "drained" if draining else "resumed"}
 
 
 def _end_lease(controller: Controller, lease: dict[str, Any], reason: str) -> None:

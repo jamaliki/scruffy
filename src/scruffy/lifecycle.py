@@ -19,7 +19,8 @@ from .health import (
     searching_hold_nodes,
     unavailable_gpu_ids,
 )
-from .leases import lease_accepts, lease_inventory, lease_remaining_seconds
+from .hold_swap import swap_reserved_jobs, swap_retry_request
+from .leases import lease_accepts, lease_inventory, lease_remaining_seconds, primary_placement_reason
 from .models import (
     Assignment,
     NodeInventory,
@@ -810,7 +811,14 @@ def _slot_handoff_choice(
             continue
         if image.get("retry_lease_id") not in (None, target.lease_id):
             continue
+        reserved = swap_reserved_jobs(controller.state, target.lease_id)
+        if reserved is not None and image["id"] not in reserved:
+            continue
         request = ResourceRequest.from_dict(image["request"])
+        if target.lease is None and not is_system_job(image) and primary_placement_reason(
+            controller.state.get("allocation", {}), request, now
+        ):
+            continue
         if target.lease is not None and not lease_accepts(
             target.lease,
             request,
@@ -820,10 +828,11 @@ def _slot_handoff_choice(
             untimed_margin_seconds=controller.drain_before_end_seconds,
         ):
             continue
+        placement_request = swap_retry_request(controller.state, image, target.lease_id, request)
         nodes = tuple(
             node
             for node in handoff.get("nodes") or ()
-            if isinstance(node, str) and request.allows_node(node)
+            if isinstance(node, str) and placement_request.allows_node(node)
         )
         try:
             restricted = replace(request, allowed_nodes=nodes)
@@ -883,15 +892,23 @@ def schedule(controller: Controller) -> None:
         for target in targets:
             limit = len(queued) if best is None else best[0]
             if target.lease is None:
-                candidates = queued[:limit]
-                if pinned:
-                    candidates = [job for job in candidates if job.job_id not in pinned]
+                candidates = [
+                    job for job in queued[:limit] if job.job_id not in pinned and (
+                        job.job_id in system or not primary_placement_reason(
+                            controller.state.get("allocation", {}), job.request, now
+                        )
+                    )
+                ]
             else:
                 # System jobs hold devices of the primary allocation only.
+                reserved = swap_reserved_jobs(controller.state, target.lease_id)
                 candidates = [
-                    queued_job
+                    QueuedJob(queued_job.job_id, swap_retry_request(
+                        controller.state, image, target.lease_id, queued_job.request
+                    )) if reserved is not None else queued_job
                     for queued_job, image in zip(queued[:limit], queued_images[:limit])
                     if queued_job.job_id not in system
+                    and (reserved is None or queued_job.job_id in reserved)
                     and pinned.get(queued_job.job_id) in (None, target.lease_id)
                     and lease_accepts(
                         target.lease,
@@ -931,9 +948,11 @@ def schedule(controller: Controller) -> None:
             if choice is None:
                 continue
             queued_job, assignment = choice
-            if target.lease_id is not None:
-                assignment = replace(assignment, lease_id=target.lease_id)
             index = priority[queued_job.job_id]
+            if target.lease_id is not None:
+                assignment = replace(
+                    assignment, lease_id=target.lease_id, request=queued[index].request,
+                )
             if best is None or index < best[0]:
                 best = (index, queued_job, assignment)
             if index == 0:

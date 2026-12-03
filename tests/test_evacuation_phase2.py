@@ -159,7 +159,7 @@ class EvacuationHoldTests(unittest.TestCase):
     def test_requires_a_single_job_and_numeric_hold(self) -> None:
         for scope in ({}, {"job_id": "training", "retry_on_hold": "gpu-12"}):
             arguments = {"retry_on_hold": "102", **scope}
-            with self.assertRaisesRegex(ValueError, "single job and a numeric Slurm job ID"):
+            with self.assertRaisesRegex(ValueError, "numeric Slurm job ID"):
                 request_evacuation(self.root, **arguments)
         self.assertEqual([], list_commands(self.root))
 
@@ -188,7 +188,8 @@ class EvacuationHoldTests(unittest.TestCase):
             _apply_tick(self.controller)
         operation = wait_for_evacuation(self.root, "late", timeout=0)
         self.assertEqual("complete", operation["state"])
-        self.assertTrue(self.controller.state["draining"])
+        self.assertFalse(self.controller.state["draining"])
+        self.assertTrue(self.controller.state["allocation"]["placement_draining"])
 
 
 def _controller_worker(root: str, workspace: str) -> None:

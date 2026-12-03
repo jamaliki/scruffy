@@ -919,6 +919,29 @@ and dashboard show leases alongside the primary allocation.
   scruffy lease release 4242 --wait           # lease ID or Slurm job ID
   ```
 
+  Use `scruffy lease drain 4242 --wait` to stop new launches on just that
+  hold, and `scruffy lease resume 4242 --wait` to reopen it. Work on other
+  holds keeps launching. To checkpoint and retry work on a specific replacement:
+
+  ```bash
+  scruffy evacuate --hold 4242 --retry-on-hold 4243 --wait
+  ```
+
+  To replace a hold, use `lease swap` instead of issuing those steps by hand:
+
+  ```bash
+  scruffy lease swap 4242 4243 --dry-run
+  scruffy lease swap 4242 4243 --request-id swap-4242-4243 --wait
+  ```
+
+  The replacement may already be attached or may be a dedicated Slurm hold
+  that has yet to start. Swap waits for the replacement and checks capacity
+  before draining the source. It moves jobs configured to checkpoint and
+  retry, lets the others finish on the source, and detaches an attached
+  source after the retries start on the replacement. It never cancels
+  either Slurm hold. Run the controller with `serve --hub` if it needs to
+  outlive both holds.
+
   To attach several dedicated holds and submit an ordinary workflow in one
   command, repeat `--hold`. Run this on a Slurm host with access to the
   queue root:
@@ -1019,9 +1042,9 @@ the allocation only once the controller's heartbeat has been stale for
 `heartbeat_timeout_seconds` and no worker step is live, so a crashed hub does
 not strand GPUs.
 
-Current limits: leases have no GPU health monitor of their own. A primary
-deadline drain also pauses lease placement. Like any restart, a hub restart
-pauses launches until `scruffy resume`.
+Leases have no GPU health monitor of their own. The primary deadline stops
+new launches on the primary only. A hub restart pauses all launches until
+`scruffy resume`.
 
 ## Development
 

@@ -30,9 +30,12 @@ from .health import (
     set_quarantine,
 )
 from .health_worker import health_worker_release_sha256 as _health_worker_release_sha256
+from .held_capacity import check_idle_holds
+from .hold_swap import active_source_hold, plan_retry_placements, swap_plan
 from .lease_runtime import (
     advance_releases,
     attach_lease,
+    change_hold_drain,
     find_lease,
     lease_command_outcome,
     observe_leases,
@@ -40,13 +43,17 @@ from .lease_runtime import (
     release_idle_on_shutdown,
     release_lease,
     report_autoscale,
+    set_hold_drain,
     write_lease_heartbeat,
 )
 from .leases import (
     LeaseSettings,
+    find_hold,
     is_live,
     lease_accepts,
     lease_inventory,
+    lease_placement_reason,
+    parse_time,
     pool_accepts,
 )
 from .lifecycle import (
@@ -90,8 +97,11 @@ from .slurm import (
     build_health_srun_argv,
     build_srun_environment,
     cancel_step,
+    lease_job,
+    live_steps,
     signal_step,
 )
+from .slurm_runtime import step_snapshot
 from .state import (
     after_commit,
     apply_workload_event,
@@ -188,6 +198,7 @@ COMMAND_OUTCOME_KINDS = {
     "allocation.draining",
     "allocation.drain_ignored",
     "allocation.launches_resumed",
+    "allocation.placement_changed",
     "allocation.resume_ignored",
     "resource.gpu_health_changed",
     "evacuation.requested",
@@ -200,6 +211,8 @@ COMMAND_OUTCOME_KINDS = {
     "lease.attach_ignored",
     "lease.releasing",
     "lease.release_ignored",
+    "lease.placement_changed",
+    "evacuation.awaiting_hold",
 }
 
 EVACUATION_TERMINAL_OUTCOMES = frozenset(
@@ -358,6 +371,7 @@ def _initialize_controller(
             )
             if (
                 isinstance(evacuation, dict)
+                and evacuation.get("source_lease_id") is None
                 and evacuation.get("state") not in {"complete", "partial", "cancelled"}
                 and isinstance(request, dict)
             ):
@@ -421,6 +435,11 @@ def _initialize_controller(
             metadata["controller_slurm_job_id"] = metadata.pop("slurm_job_id", None)
         if same_slurm_allocation and isinstance(previous.get("handover"), dict):
             metadata["handover"] = previous["handover"]
+        if same_slurm_allocation and previous.get("placement_draining"):
+            metadata["placement_draining"] = True
+        metadata["drain_before_end_seconds"] = drain_before_end_seconds
+        if lease_settings is not None:
+            metadata["lease_settings"] = lease_settings.to_dict()
         deadline_at = metadata.get("deadline_at")
         if drain_before_end_seconds and isinstance(deadline_at, str):
             deadline = datetime.fromisoformat(deadline_at)
@@ -1033,6 +1052,18 @@ def _evacuation_request(
         ):
             raise ValueError("retry_on_hold requires a single job and a numeric Slurm job ID")
         request["retry_on_hold"] = hold
+    if command.get("kind") in {"evacuate_hold", "lease.swap"}:
+        source = command.get("source_hold")
+        if not isinstance(source, str) or not source.strip() or trigger or resume_after:
+            raise ValueError("hold evacuation requires a source and cannot use --resume-after or a trigger")
+        request["source_hold"] = source
+        hold = command.get("retry_on_hold")
+        if hold is not None or command.get("kind") == "lease.swap":
+            if not isinstance(hold, str) or not hold.isascii() or not hold.isdecimal():
+                raise ValueError("destination must be a numeric Slurm job ID")
+            request["retry_on_hold"] = hold
+        if command.get("kind") == "lease.swap":
+            request["swap"] = True
     return request_id, request, resume_after
 
 
@@ -1165,6 +1196,8 @@ def _evacuation_cancel(controller: Controller, command: dict[str, Any]) -> None:
     history = controller.state.setdefault("evacuation_history", {}).get(evacuation_id)
     if not isinstance(request, dict) or not isinstance(history, dict):
         raise StorageError(f"unknown evacuation request ID {evacuation_id!r}")
+    if resume and history.get("source_hold") is not None:
+        raise ValueError("use lease resume to reopen the evacuated hold")
     current = controller.state.get("evacuation")
     if (
         isinstance(current, dict)
@@ -1211,7 +1244,8 @@ def _evacuation_cancel(controller: Controller, command: dict[str, Any]) -> None:
 
 
 def _evacuation_targets(
-    controller: Controller, request_id: str, scope: dict[str, str], requested_at: str
+    controller: Controller, request_id: str, scope: dict[str, str], requested_at: str,
+    *, source_lease_id: str | None = None, move_ids: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     targets: dict[str, dict[str, Any]] = {}
     for job in sorted(
@@ -1220,12 +1254,11 @@ def _evacuation_targets(
     ):
         if (
             job.get("state") != "running"
-            or job_lease_id(job) is not None
+            or job_lease_id(job) != source_lease_id
             or is_system_job(job)
             or not _evacuation_matches_scope(job, scope)
+            or (move_ids is not None and job["id"] not in move_ids)
         ):
-            # Evacuation belongs to the primary allocation's lifetime; a lease
-            # job's allocation is unaffected by it.
             continue
         policy = job.get("recovery") if isinstance(job.get("recovery"), dict) else None
         evacuation_policy = policy.get("evacuation") if policy else None
@@ -1361,6 +1394,100 @@ def _evacuation_destination(controller: Controller, request: dict[str, Any]) -> 
     return {"retry_on_hold": hold, "retry_lease_id": lease["lease_id"]}
 
 
+def _start_hold_evacuation(controller, operation, request, hold, *, move_ids=None) -> None:
+    requested_at = utc_now()
+    operation.update(
+        state="requested", requested_at=requested_at,
+        targets=_evacuation_targets(
+            controller, operation["request_id"], request["scope"], requested_at,
+            source_lease_id=hold.get("lease_id"), move_ids=move_ids,
+        ),
+    )
+    job_id = request["scope"].get("job_id")
+    if job_id is not None and job_id not in operation["targets"]:
+        raise ValueError("evacuation target is not running on the source hold")
+    if move_ids is None and request.get("retry_on_hold"):
+        lease = find_lease(controller, request["retry_on_hold"])
+        if lease is None or lease is hold or lease.get("kind") != "attached":
+            raise ValueError("destination must be a different attached hold")
+        jobs = [controller.state["jobs"][job_id] for job_id in operation["targets"]]
+        if any(_recovery_candidate({**job, "state": "failed", "reason": "evacuated"}) is None
+               for job in jobs):
+            raise ValueError("a selected job cannot retry")
+        if lease.get("state") != "running" or lease.get("draining"):
+            raise ValueError("destination cannot run the selected retries")
+        _, blockers = plan_retry_placements(
+            controller.state, lease, jobs, time.time(), controller.lease_settings,
+        )
+        if blockers:
+            raise ValueError("destination cannot run the selected retries")
+        operation["retry_lease_id"] = lease["lease_id"]
+    set_hold_drain(controller, hold, True)
+    _evacuation_emit(controller, operation, request, "evacuation.requested")
+
+
+def _begin_hold_evacuation(controller, request_id, request) -> None:
+    hold = active_source_hold(controller.state, request["source_hold"])
+    operation = {
+        "v": 1, "request_id": request_id, "scope": request["scope"],
+        "source_hold": hold.get("slurm_job_id") or hold.get("id"),
+        "source_lease_id": hold.get("lease_id"), "targets": {}, "resume_after": False,
+    }
+    if not request.get("swap"):
+        _start_hold_evacuation(controller, operation, request, hold)
+        return
+    plan = swap_plan(
+        controller.state, request["source_hold"], request["retry_on_hold"],
+        time.time(), settings=controller.lease_settings,
+    )
+    operation.update(state="awaiting_hold", swap=True, plan=plan, requested_at=utc_now())
+    _evacuation_emit(controller, operation, request, "evacuation.awaiting_hold")
+    controller.last_swap_check = float("-inf")
+
+
+def _advance_waiting_swap(controller, operation, request) -> None:
+    if time.monotonic() - controller.last_swap_check < 5:
+        return
+    controller.last_swap_check = time.monotonic()
+    source = operation["source_lease_id"] or operation["source_hold"]
+    destination = request["retry_on_hold"]
+    try:
+        hold = active_source_hold(controller.state, source)
+        now = time.time()
+        plan = swap_plan(
+            controller.state, source, destination, now, settings=controller.lease_settings
+        )
+        lease = find_lease(controller, destination)
+        if lease is None or lease.get("state") == "ended":
+            observed = lease_job(destination)
+            if observed.terminal:
+                raise ValueError("replacement hold ended before the swap")
+            if observed.state == "RUNNING":
+                check_idle_holds([destination])
+                attach = attach_lease(controller, {
+                    "slurm_job_id": destination, "projects": hold.get("projects"),
+                })
+                if attach["state"] not in {"attached", "already_attached"}:
+                    raise ValueError(str(attach.get("reason") or "cannot attach replacement hold"))
+                plan = swap_plan(
+                    controller.state, source, destination, time.time(),
+                    settings=controller.lease_settings,
+                )
+    except (OSError, subprocess.SubprocessError):
+        return  # An unavailable Slurm query is not proof the hold ended.
+    except ValueError as exc:
+        operation.update(state="partial", reason=str(exc))
+        _evacuation_emit(controller, operation, request, "evacuation.partial")
+        return
+    if plan["state"] != "ready" or plan["starting"]:
+        if operation.get("plan") != plan:
+            operation["plan"] = plan
+            _evacuation_emit(controller, operation, request, "evacuation.awaiting_hold")
+        return
+    operation.update(plan=plan, retry_lease_id=plan["retry_lease_id"])
+    _start_hold_evacuation(controller, operation, request, hold, move_ids=set(plan["move"]))
+
+
 def _begin_evacuation(
     controller: Controller,
     command: dict[str, Any],
@@ -1396,6 +1523,9 @@ def _begin_evacuation(
     scope = request["scope"]
     if "job_id" in scope and scope["job_id"] not in controller.state["jobs"]:
         raise KeyError(f"unknown job {scope['job_id']}")
+    if request.get("source_hold") is not None:
+        _begin_hold_evacuation(controller, request_id, request)
+        return
     destination = _evacuation_destination(controller, request)
     requested_at = utc_now()
     if request.get("trigger") is not None:
@@ -1486,17 +1616,22 @@ def _write_signal_receipt(
 
 
 def _owned_slurm_step(controller: Controller, job: dict[str, Any]) -> str:
+    view = step_snapshot(controller, job)
+    leased = job_lease_id(job) is not None
+    if view.ended or not view.slurm_job_id or (view.query_error and not leased):
+        raise StorageError(f"cannot verify live Slurm steps for {job['id']}")
     expected = job.get("slurm_step_id")
     token = job.get("launch_token")
+    steps = live_steps(view.slurm_job_id) if leased else view.steps
     matches = [
         step
-        for step in controller.slurm_steps
-        if (expected and step.step_id == expected) or (token and step.name == token)
+        for step in steps
+        if (token and step.name == token) or (not leased and expected and step.step_id == expected)
     ]
     matches = list({step.step_id: step for step in matches}.values())
     if len(matches) != 1:
         raise StorageError(f"cannot prove one owned Slurm step for {job['id']}")
-    prefix = f"{controller.slurm_job_id}."
+    prefix = f"{view.slurm_job_id}."
     step_id = matches[0].step_id
     suffix = step_id.removeprefix(prefix)
     if not step_id.startswith(prefix) or not suffix.isascii() or not suffix.isdecimal():
@@ -1511,6 +1646,13 @@ def _target_identity_valid(
         return False
     if controller.launcher == "slurm":
         incarnation = controller.allocation_incarnation
+        lease_id = job_lease_id(job)
+        if lease_id is not None:
+            lease = controller.state.get("leases", {}).get(lease_id) or {}
+            try:
+                incarnation = AllocationIncarnation.from_dict(lease.get("incarnation"))
+            except (ValueError, TypeError):
+                return False
         return bool(
             isinstance(job.get("launch_token"), str)
             and incarnation is not None
@@ -1540,7 +1682,7 @@ def _signal_evacuation_target(
     if controller.launcher == "slurm":
         try:
             target_step = _owned_slurm_step(controller, job)
-        except (StorageError, ValueError) as exc:
+        except (StorageError, ValueError, OSError, subprocess.SubprocessError) as exc:
             target.update({"outcome": "lost", "reason": f"signal_target_invalid:{exc}"})
             return
     else:
@@ -1578,7 +1720,7 @@ def _signal_evacuation_target(
     try:
         if controller.launcher == "slurm":
             job["slurm_step_id"] = target_step
-            signal_step(controller.slurm_job_id or "", target_step, target["signal"])
+            signal_step(step_snapshot(controller, job).slurm_job_id, target_step, target["signal"])
         else:
             running = controller.running[job["id"]]
             signal_process(running.process, signal.Signals.SIGUSR1)
@@ -1639,6 +1781,63 @@ def _evacuation_target_terminal(
         target.update({"outcome": "lost", "reason": f"job_{state}"})
 
 
+def _swap_retry_readiness(controller, operation, lease, now) -> tuple[bool, str | None]:
+    jobs = controller.state["jobs"]
+    ready = True
+    for target in operation["targets"].values():
+        retry_id = target.get("successor_job_id")
+        if retry_id is None:
+            continue
+        retry = jobs.get(retry_id) or find_archived_job(controller.root, retry_id) or {}
+        state = retry.get("state")
+        if state in {"running", "finishing", "succeeded"} and job_lease_id(retry) == lease["lease_id"]:
+            continue
+        if state is None or state in TERMINAL_JOB_STATES:
+            return False, f"retry {retry_id} did not start successfully on the replacement"
+        if state in {"queued", "blocked"}:
+            reason = lease_placement_reason(
+                lease, ResourceRequest.from_dict(retry["request"]), job_project(retry),
+                now, settings=controller.lease_settings,
+                untimed_margin_seconds=controller.drain_before_end_seconds,
+            )
+            if reason is not None:
+                return False, f"retry {retry_id} cannot start on the replacement: {reason}"
+        ready = False
+    return ready, None
+
+
+def _finish_swap(controller, operation, request) -> None:
+    jobs = controller.state["jobs"]
+    lease = controller.state.get("leases", {}).get(operation["retry_lease_id"]) or {}
+    now = time.time()
+    end = parse_time(lease.get("end_at"))
+    if lease.get("state") != "running" or lease.get("draining") or (end is not None and end <= now):
+        ready, failure = False, "replacement hold stopped accepting work"
+    else:
+        ready, failure = _swap_retry_readiness(controller, operation, lease, now)
+    for job_id in operation["plan"]["finish_on_source"]:
+        job = jobs.get(job_id) or find_archived_job(controller.root, job_id) or {}
+        if not job or (job["state"] in TERMINAL_JOB_STATES and job["state"] != "succeeded"):
+            failure = failure or f"job {job_id} did not finish successfully on the source"
+            break
+    old_id = operation["source_lease_id"]
+    if failure is not None:
+        operation.update(state="partial", reason=failure)
+    elif not ready or any(
+        job["state"] in ACTIVE_JOB_STATES and not is_system_job(job) and job_lease_id(job) == old_id
+        for job in jobs.values()
+    ):
+        return
+    else:
+        source = controller.state.get("leases", {}).get(old_id)
+        if source is not None and source.get("state") != "ended":
+            release_lease(controller, {"lease_id": old_id})
+            operation["state"] = "releasing_source"
+        else:
+            operation["state"] = "complete"
+    _evacuation_emit(controller, operation, request, f"evacuation.{operation['state']}")
+
+
 def _advance_evacuation(controller: Controller) -> None:
     evacuation = controller.state.get("evacuation")
     if (
@@ -1649,6 +1848,18 @@ def _advance_evacuation(controller: Controller) -> None:
     request_id = evacuation.get("request_id")
     request = controller.state.setdefault("evacuation_requests", {}).get(request_id)
     if not isinstance(request_id, str) or not isinstance(request, dict):
+        return
+    if evacuation["state"] == "awaiting_hold":
+        _advance_waiting_swap(controller, evacuation, request)
+        return
+    if evacuation["state"] == "placing":
+        _finish_swap(controller, evacuation, request)
+        return
+    if evacuation["state"] == "releasing_source":
+        source = controller.state.get("leases", {}).get(evacuation["source_lease_id"])
+        if source is None or source.get("state") == "ended":
+            evacuation["state"] = "complete"
+            _evacuation_emit(controller, evacuation, request, "evacuation.complete")
         return
     for target in evacuation.get("targets", {}).values():
         if not isinstance(target, dict):
@@ -1671,7 +1882,11 @@ def _advance_evacuation(controller: Controller) -> None:
         for target in evacuation.get("targets", {}).values()
         if isinstance(target, dict)
     ]
-    if outcomes and all(outcome in {"completed", "retry_queued"} for outcome in outcomes):
+    if all(outcome in {"completed", "retry_queued"} for outcome in outcomes):
+        if evacuation.get("swap"):
+            evacuation["state"] = "placing"
+            _evacuation_emit(controller, evacuation, request, "evacuation.placing")
+            return
         evacuation["state"] = "complete"
         if evacuation.get("resume_after"):
             controller.state["draining"] = False
@@ -1681,13 +1896,6 @@ def _advance_evacuation(controller: Controller) -> None:
     elif outcomes and all(outcome in EVACUATION_TERMINAL_OUTCOMES for outcome in outcomes):
         evacuation["state"] = "partial"
         _evacuation_emit(controller, evacuation, request, "evacuation.partial")
-    elif not outcomes:
-        evacuation["state"] = "complete"
-        if evacuation.get("resume_after"):
-            controller.state["draining"] = False
-            controller.state["drain_requested"] = False
-            controller.state["allocation"]["state"] = "running"
-        _evacuation_emit(controller, evacuation, request, "evacuation.complete")
 
 
 def _resolution_workflow_jobs(
@@ -3015,11 +3223,13 @@ def _ingest_commands(
                 handled.append((source, command, attach_lease(controller, command)))
             elif command.get("kind") == "lease.release":
                 handled.append((source, command, release_lease(controller, command)))
-            elif command.get("kind") in {"evacuate", "evacuate_to_hold"}:
+            elif command.get("kind") == "hold.placement":
+                handled.append((source, command, change_hold_drain(controller, command)))
+            elif command.get("kind") in {"evacuate", "evacuate_to_hold", "evacuate_hold", "lease.swap"}:
                 try:
                     _begin_evacuation(controller, command)
                     outcome = (
-                        {"state": "accepted"} if command["kind"] == "evacuate_to_hold" else None
+                        {"state": "accepted"} if command["kind"] != "evacuate" else None
                     )
                 except (KeyError, StorageError, TypeError, ValueError) as exc:
                     outcome = {"state": "rejected", "reason": str(exc)}
@@ -3464,12 +3674,18 @@ def _discard_journaled_commands(controller: Controller) -> None:
             elif command.get("kind") == "cancel_jobs":
                 outcome = {"state": "rejected", "reason": data.get("reason")}
             elif (
-                command.get("kind") in {"evacuate", "evacuate_to_hold"}
+                command.get("kind") in {"evacuate", "evacuate_to_hold", "evacuate_hold", "lease.swap"}
                 and event.get("kind") == "command.rejected"
             ):
                 outcome = {"state": "rejected", "reason": data.get("reason")}
-            elif command.get("kind") == "evacuate_to_hold":
+            elif command.get("kind") in {"evacuate_to_hold", "evacuate_hold", "lease.swap"}:
                 outcome = {"state": "accepted"}
+            elif command.get("kind") == "hold.placement":
+                outcome = (
+                    {"state": "rejected", "reason": data.get("reason")}
+                    if event.get("kind") == "command.rejected"
+                    else {"state": "drained" if data.get("draining") else "resumed"}
+                )
             elif command.get("kind") in {"lease.attach", "lease.release"}:
                 outcome = lease_command_outcome(event.get("kind"), data)
             else:
@@ -4030,6 +4246,10 @@ def _drain_for_deadline(controller: Controller) -> None:
         due = due.replace(tzinfo=UTC)
     if datetime.now(UTC) < due:
         return
+    if controller.launcher == "slurm":
+        if not allocation.get("placement_draining"):
+            set_hold_drain(controller, allocation, True)
+        return
     controller.state["draining"] = True
     controller.state["drain_requested"] = True
     allocation["state"] = "draining"
@@ -4159,7 +4379,8 @@ def _serve(controller: Controller) -> None:
 def _evacuate_for_deadline(controller: Controller) -> None:
     """Start the same evacuation state machine at the configured deadline."""
 
-    if controller.state.get("evacuation") is not None:
+    current = controller.state.get("evacuation") or {}
+    if current and current.get("state") not in {"complete", "partial", "cancelled"}:
         return
     allocation = controller.state.get("allocation")
     evacuate_at = (
@@ -4180,12 +4401,16 @@ def _evacuate_for_deadline(controller: Controller) -> None:
     request_id = "deadline-evacuation"
     if controller.allocation_incarnation is not None:
         request_id += f"-{controller.allocation_incarnation.fingerprint_sha256[:16]}"
+    if request_id in controller.state.get("evacuation_requests", {}):
+        return
     _begin_evacuation(
         controller,
         {
             "request_id": request_id,
             "scope": {},
             "resume_after": False,
+            **({"kind": "evacuate_hold", "source_hold": "primary"}
+               if controller.launcher == "slurm" else {}),
         },
         automatic=True,
     )

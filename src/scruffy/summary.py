@@ -9,17 +9,27 @@ from datetime import datetime
 from typing import Any
 
 from ._compat import UTC
-from .leases import is_live, lease_view
+from .health import (
+    nodes_requiring_exact_gpu_binding, quarantined_nodes, searching_hold_nodes, unavailable_gpu_ids,
+)
+from .hold_swap import swap_reserved_jobs, swap_retry_request
+from .leases import (
+    is_live, lease_inventory, lease_placement_reason, lease_settings_from_dict, lease_view,
+    parse_time, primary_placement_reason,
+)
 from .models import (
     ACTIVE_JOB_STATES,
     DEFAULT_PROJECT,
+    NodeInventory,
+    QueuedJob,
     TERMINAL_JOB_STATES,
     ResourceRequest,
     job_priority,
     job_project,
     normalize_project_id,
 )
-from .scheduler import project_gpu_usage, queue_priority_key
+from .scheduler import available_resources, choose_first_fitting_job, project_gpu_usage, queue_priority_key
+from .state import active_assignments
 from .workflows import select_task_attempts
 
 ATTENTION_STATES = {"failed", "lost", "rejected", "skipped"}
@@ -734,6 +744,69 @@ def build_summary(
     }
 
 
+def placement_options(state: dict[str, Any], job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Explain each hold with the same fit and time checks used for placement."""
+
+    if job.get("state") not in {"queued", "blocked", "submitted"} or not job.get("request"):
+        return []
+    allocation = state.get("allocation") or {}
+    now = datetime.now(UTC).timestamp()
+    config = allocation.get("lease_settings")
+    settings = lease_settings_from_dict(config) if config else None
+    primary = tuple(NodeInventory.from_dict(node["capacity"])
+                    for node in state.get("nodes", {}).values() if "capacity" in node)
+    targets = [(allocation, primary)] if primary else []
+    targets.extend((lease, lease_inventory(lease)) for lease in state.get("leases", {}).values()
+                   if is_live(lease) or job.get("retry_lease_id") == lease.get("lease_id"))
+    options = [
+        _placement_option(state, job, hold, inventory, now, settings) for hold, inventory in targets
+    ]
+    if job.get("retry_lease_id") and not any(o["lease_id"] == job["retry_lease_id"] for o in options):
+        options.append({"lease_id": job["retry_lease_id"], "fits": False, "reason": "hold_not_found"})
+    return options
+
+
+def _placement_option(state, job, hold, inventory, now, settings) -> dict[str, Any]:
+    allocation = state.get("allocation") or {}
+    lease_id = hold.get("lease_id")
+    request = ResourceRequest.from_dict(job["request"])
+    health = state.get("gpu_health") or {}
+    if lease_id is None:
+        reason = primary_placement_reason(hold, request, now)
+        unavailable = unavailable_gpu_ids(health, inventory)
+        searching = searching_hold_nodes(health)
+        unavailable.update({n.name: n.gpu_ids for n in inventory if n.name in searching})
+    else:
+        reason = lease_placement_reason(
+            hold, request, job_project(job), now, settings=settings,
+            untimed_margin_seconds=allocation.get("drain_before_end_seconds", 900),
+        )
+        quarantined = quarantined_nodes(health)
+        unavailable = {n.name: n.gpu_ids for n in inventory if n.name in quarantined}
+    if job.get("retry_lease_id") not in (None, lease_id):
+        reason = "retry_pinned_elsewhere"
+    reserved = swap_reserved_jobs(state, lease_id)
+    if reason is None and reserved is not None and job["id"] not in reserved:
+        reason = "reserved_for_swap"
+    assignments = active_assignments(state, lease_id)
+    free = available_resources(inventory, assignments, unavailable)
+    placement = swap_retry_request(state, job, lease_id, request)
+    if reason is None and choose_first_fitting_job(
+        inventory, assignments, [QueuedJob(job["id"], placement)], unavailable,
+        exact_gpu_nodes=nodes_requiring_exact_gpu_binding(health, inventory) if lease_id is None else (),
+        slurm_count_binding=allocation.get("launcher") == "slurm" or lease_id is not None,
+    ) is None:
+        reason = "insufficient_free_capacity"
+    end = parse_time(hold.get("end_at") or hold.get("deadline_at"))
+    return {
+        "lease_id": lease_id, "slurm_job_id": hold.get("slurm_job_id"),
+        "fits": reason is None, "reason": reason,
+        "remaining_seconds": max(0, int(end - now)) if end is not None else None,
+        "nodes": [{"name": n.name, "gpus_free": len(n.gpu_ids), "cpus_free": n.cpus,
+                   "memory_gb_free": n.memory_gb} for n in free],
+    }
+
+
 def explain_job(state: dict[str, Any], job_id: str) -> dict[str, Any]:
     """Explain one job and the current state of each declared dependency."""
 
@@ -790,5 +863,6 @@ def explain_job(state: dict[str, Any], job_id: str) -> dict[str, Any]:
         "dependencies": dependencies,
         "conditions": conditions,
         "blockers": list(job.get("blockers") or []),
+        "placement_options": placement_options(state, job),
         "explanation": job.get("reason") or job.get("state"),
     }

@@ -68,7 +68,7 @@ def _existing_holds(
     return result
 
 
-def _check_idle_holds(ids: Sequence[str]) -> None:
+def check_idle_holds(ids: Sequence[str]) -> None:
     if not ids:
         return
     try:
@@ -116,7 +116,7 @@ def ensure_holds(
     project = normalize_project_id(project_id) if project_id is not None else None
     result = _existing_holds(root, ids, project)
     missing = [job_id for job_id in ids if job_id not in result]
-    _check_idle_holds(missing)
+    check_idle_holds(missing)
     deadline = time.monotonic() + timeout
     for job_id in missing:
         remaining = deadline - time.monotonic()

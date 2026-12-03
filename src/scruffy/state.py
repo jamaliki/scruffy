@@ -866,6 +866,11 @@ def load_recovered_state(root: Path) -> dict[str, Any]:
             state["drain_requested"] = True
             if isinstance(state.get("allocation"), dict):
                 state["allocation"]["state"] = "draining"
+        elif event.get("kind") == "allocation.placement_changed":
+            allocation = state.get("allocation") or {}
+            data = event.get("data") or {}
+            if data.get("id") == allocation.get("id"):
+                allocation["placement_draining"] = data["draining"]
         elif event.get("kind") == "allocation.launches_paused":
             state["launches_paused"] = True
         elif event.get("kind") == "allocation.launches_resumed":
@@ -932,7 +937,7 @@ def load_recovered_state(root: Path) -> dict[str, Any]:
                                 state.setdefault("evacuation_requests", {})[request_id] = copy.deepcopy(
                                     request
                                 )
-                            if event.get("kind") == "evacuation.requested":
+                            if event.get("kind") == "evacuation.requested" and evacuation.get("source_hold") is None:
                                 state["draining"] = True
                                 state["drain_requested"] = True
                                 if isinstance(state.get("allocation"), dict):
