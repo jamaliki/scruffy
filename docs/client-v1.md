@@ -21,7 +21,7 @@ falls back to `state.json`, preserving compatibility with older queue roots.
 | Submit complete DAG | `scruffy submit-workflow FILE` | `submit_workflow(...)` |
 | Full state or one job | `scruffy status [JOB]` | `status(root, job_id=None)` |
 | Job ID for a reference | `status`, `logs`, `wait`, `cancel` | `resolve_job_reference(root, reference, project_id=None)` |
-| Bounded orientation | `scruffy summary` | `summary(root)` |
+| Bounded orientation | `scruffy summary` | `summary(root)`, MCP `overview()` |
 | Resource availability | `scruffy resources` | MCP `resources()` |
 | GPU identity and health | `scruffy gpus` | MCP `gpus()` |
 | Inspect one GPU slot | `scruffy gpu NODE SLOT` | MCP `inspect_gpu(node, slot)` |
@@ -127,7 +127,13 @@ terminal jobs, an `archived_jobs` total, node availability, and an
 `allocation.heartbeat_age_seconds` is the age of the controller's last
 heartbeat (refreshed every few seconds); a large value means no controller is
 serving the queue root, for example after its hold allocation was replaced.
-The MCP overview carries the same field.
+The MCP `overview()` carries the same field, project scope, counts, aggregate
+capacity and lease totals, and the cursor. By default it gives only the GPU
+monitor status and current evacuation status, without job rows, per-device
+samples, evacuation targets, or evacuation history. An MCP cursor reset also
+returns this compact overview. Pass `overview(verbose=True)` for the full
+summary, including the diagnostic fields. The CLI and Python `summary` output
+are unchanged.
 
 The focused CLI and MCP views return that same cursor with compact job
 identities. `queue` contains `submitted` and `queued`; `running` contains every
@@ -145,7 +151,7 @@ GPU scheduler states are `free`, `assigned`, `stopped`, `parked`, `node_held`,
 `health_unknown`, and `quarantined_observed`. `stopped` identifies the
 quarantined UUID; for a sentinel-held quarantine it is the slot the hold's
 sentinel occupies, and `parked` is a sentinel still searching. `gpus` also
-returns `holds`, and `overview`/`summary` return `gpu_holds`: per held
+returns `holds`, and `overview(verbose=True)`/`summary` return `gpu_holds`: per held
 quarantine its `node`, `uuid`, `state` (`searching`, `holding`, `waiting`, or
 `failed`), holding sentinel `job_id`, `blocked_by` job IDs, tracked
 `sentinels`, and `detail`. Job views carry `system` (`"gpu_hold"` for a

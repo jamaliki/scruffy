@@ -13,6 +13,7 @@ from unittest import mock
 from scruffy.mcp_server import (
     compact_event,
     compact_explanation,
+    create_server,
     dispatch_tool,
     event_matches,
     minimal_overview,
@@ -281,6 +282,34 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn("argv", encoded)
         self.assertNotIn("environment", encoded)
         self.assertNotIn("secret", encoded)
+
+    def test_compact_overview_does_not_grow_with_health_samples_or_evacuation_history(self) -> None:
+        payload = "diagnostic " * 10_000
+        overview = {
+            "resources": {"gpus_free": 6},
+            "leases": {"totals": {"running": 1, "gpus_total": 8}},
+            "gpu_health": {
+                "mode": "observe",
+                "isolation": "gpu",
+                "monitor": {"status": "running", "error": payload},
+                "nodes": {"gpu-0": {"devices": [{"sample": payload}]}},
+            },
+            "evacuation": {"state": "pending", "request_id": "recover", "targets": {"job-1": payload}},
+            "evacuation_history": {"older": payload},
+        }
+        compact = minimal_overview(overview)
+
+        self.assertLess(len(json.dumps(compact)), 1_000)
+        self.assertEqual(
+            {"mode": "observe", "isolation": "gpu", "monitor": {"status": "running"}},
+            compact["gpu_health"],
+        )
+        self.assertEqual(
+            {"state": "pending", "request_id": "recover", "target_count": 1}, compact["evacuation"]
+        )
+        self.assertEqual(6, compact["resources"]["gpus_free"])
+        self.assertEqual({"running": 1, "gpus_total": 8}, compact["leases"])
+        self.assertEqual(compact, minimal_overview(compact))
 
     def test_scopes_intersect_but_global_events_always_match(self) -> None:
         job = _job("job-1")
@@ -694,6 +723,41 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(ClientSession is not None, "MCP extra is not installed")
 class McpProtocolTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(ClientSession is None, "requires the MCP extra")
+    async def test_forwarded_overview_and_reset_are_compact_unless_verbose(self) -> None:
+        overview = {
+            "queue_id": "queue-1",
+            "project_id": "project-a",
+            "as_of_cursor": "queue-1:0:1:10",
+            "resources": {"gpus_free": 6},
+            "gpu_health": {"monitor": {"status": "idle"}, "nodes": {"gpu-1": {}}},
+            "evacuation_history": {"older": {"targets": {"job-1": {}}}},
+            "active": [{"id": "job-1"}],
+        }
+        calls = []
+
+        async def older_bridge(tool, params):
+            calls.append((tool, params))
+            if tool == "wait_for_updates":
+                return {"reset": True, "next_cursor": overview["as_of_cursor"], "overview": overview}
+            return overview
+
+        with tempfile.TemporaryDirectory() as directory:
+            server = create_server(Path(directory), caller=older_bridge, project_id="project-a")
+            _, compact = await server.call_tool("overview", {})
+            _, verbose = await server.call_tool("overview", {"verbose": True})
+            _, reset = await server.call_tool("wait_for_updates", {"after": "old", "timeout_seconds": 0})
+
+        self.assertEqual(6, compact["resources"]["gpus_free"])
+        self.assertEqual({"monitor": {"status": "idle"}}, compact["gpu_health"])
+        self.assertNotIn("evacuation_history", compact)
+        self.assertNotIn("active", compact)
+        self.assertEqual(overview, verbose)
+        self.assertEqual(compact, reset["overview"])
+        self.assertEqual(compact["as_of_cursor"], reset["next_cursor"])
+        self.assertEqual(("overview", {"_project_id": "project-a"}), calls[0])
+        self.assertEqual(("overview", {"_project_id": "project-a", "compact": False}), calls[1])
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -761,6 +825,7 @@ class McpProtocolTests(unittest.IsolatedAsyncioTestCase):
                 {tool.name for tool in tools.tools},
             )
             overview = self.structured(await session.call_tool("overview", {}))
+            verbose = self.structured(await session.call_tool("overview", {"verbose": True}))
             running = self.structured(await session.call_tool("running_jobs", {}))
             queued = self.structured(await session.call_tool("queue", {}))
             blocked = self.structured(await session.call_tool("blocked_jobs", {}))
@@ -782,6 +847,8 @@ class McpProtocolTests(unittest.IsolatedAsyncioTestCase):
                 listed["jobs"][0].keys(),
             )
             self.assertNotIn("jobs", overview)
+            self.assertNotIn("evacuation_history", overview)
+            self.assertEqual([self.job_id], [job["id"] for job in verbose["active"]])
             self.assertEqual([self.job_id], [job["id"] for job in running["jobs"]])
             self.assertEqual([], queued["jobs"])
             self.assertEqual([], blocked["jobs"])

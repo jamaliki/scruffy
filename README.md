@@ -451,8 +451,9 @@ uv run --extra mcp scruffy-mcp --root "$SCRUFFY_ROOT"
 
 Every server exposes focused monitoring tools:
 
-- `overview()` returns only allocation health, lifecycle counts, aggregate free
-  and total resources, and `as_of_cursor`. It never includes job rows.
+- `overview()` returns allocation health, lifecycle counts, aggregate resources,
+  and `as_of_cursor` without job rows, per-device samples, or evacuation history.
+  Pass `verbose=True` for the full summary.
 - `queue(...)` lists submitted and schedulable queued jobs.
 - `running_jobs(...)` lists every resource-holding active state, including
   starting, finishing, and cancelling transitions.

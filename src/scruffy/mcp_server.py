@@ -163,8 +163,33 @@ def compact_event(
     return result
 
 
+def _overview_fields(value: object, fields: Collection[str]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {field: copy.deepcopy(value[field]) for field in fields if field in value}
+
+
+def _overview_gpu_health(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    health = _overview_fields(value, ("mode", "isolation"))
+    monitor = _overview_fields(value.get("monitor"), ("status", "changed_at"))
+    if monitor:
+        health["monitor"] = monitor
+    return health
+
+
+def _overview_evacuation(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    evacuation = _overview_fields(value, ("state", "request_id", "requested_at", "target_count"))
+    if isinstance(value.get("targets"), dict):
+        evacuation["target_count"] = len(value["targets"])
+    return evacuation
+
+
 def minimal_overview(value: dict[str, Any]) -> dict[str, Any]:
-    """Return allocation health and aggregate capacity, without any job rows."""
+    """Project a full or already compact overview onto the same small response."""
 
     allocation = value.get("allocation")
     allocation = allocation if isinstance(allocation, dict) else {}
@@ -184,6 +209,12 @@ def minimal_overview(value: dict[str, Any]) -> dict[str, Any]:
     if allocation.get("mode"):
         allocation_view["mode"] = allocation["mode"]
     allocation_view["controller_release"] = allocation.get("controller_release", "unknown")
+    resources = resource_totals(value.get("nodes"))
+    if "nodes" not in value:
+        resources.update(_overview_fields(value.get("resources"), resources))
+    leases = value.get("leases")
+    if isinstance(leases, dict):
+        leases = leases.get("totals", leases)
 
     return {
         "v": value.get("v", 1),
@@ -196,11 +227,12 @@ def minimal_overview(value: dict[str, Any]) -> dict[str, Any]:
         "launches_paused": bool(value.get("launches_paused", False)),
         "counts": copy.deepcopy(value.get("counts", {})),
         "scheduler": copy.deepcopy(value.get("scheduler", {})),
-        "resources": resource_totals(value.get("nodes")),
-        "leases": copy.deepcopy((value.get("leases") or {}).get("totals", {})),
-        "gpu_health": copy.deepcopy(value.get("gpu_health")),
-        "evacuation": copy.deepcopy(value.get("evacuation")),
-        "evacuation_history": copy.deepcopy(value.get("evacuation_history", {})),
+        "resources": resources,
+        "leases": _overview_fields(
+            leases, ("live", "running", "pending", "releasing", "gpus_total", "gpus_used")
+        ),
+        "gpu_health": _overview_gpu_health(value.get("gpu_health")),
+        "evacuation": _overview_evacuation(value.get("evacuation")),
     }
 
 
@@ -976,14 +1008,22 @@ def create_server(
             forwarded = dict(params)
             if selected_project is not None:
                 forwarded["_project_id"] = selected_project
-            return await caller(tool, forwarded)
+            result = await caller(tool, forwarded)
+            if tool == "overview" and params.get("compact", True):
+                return minimal_overview(result)
+            if tool == "wait_for_updates" and isinstance(result.get("overview"), dict):
+                return {**result, "overview": minimal_overview(result["overview"])}
+            return result
         return await dispatch_tool(root, tool, params, project_id=selected_project)
 
     @server.tool()
-    async def overview() -> dict[str, Any]:
-        """Return minimal allocation health, job counts, capacity, and cursor."""
+    async def overview(verbose: bool = False) -> dict[str, Any]:
+        """Return allocation health, job counts, capacity, and cursor.
 
-        return await call("overview", {})
+        Set verbose to true for detailed GPU health, evacuation history, and job rows.
+        """
+
+        return await call("overview", {"compact": False} if verbose else {})
 
     @server.tool()
     async def queue(offset: int = 0, limit: int = 50) -> dict[str, Any]:
