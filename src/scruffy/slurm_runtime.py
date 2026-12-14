@@ -96,15 +96,6 @@ def _job_error(controller: Controller, job: dict[str, Any], error: str | None) -
     )
 
 
-def _needs_reconciliation(job: dict[str, Any], running: RunningProcess) -> bool:
-    return (
-        not job.get("slurm_step_id")
-        or running.final_state is not None
-        or running.process is None
-        or running.process.poll() is not None
-    )
-
-
 def refresh_slurm_snapshot(controller: Controller, now: float) -> None:
     """Refresh at most once a second to avoid a tight slurmctld RPC loop."""
 
@@ -112,14 +103,13 @@ def refresh_slurm_snapshot(controller: Controller, now: float) -> None:
         return
     lease_jobs: dict[str, bool] = {}
     job_needs_reconciliation = False
-    for job_id, running in controller.running.items():
+    for job_id in controller.running:
         job = controller.state["jobs"][job_id]
         lease_id = job_lease_id(job)
-        needed = _needs_reconciliation(job, running)
         if lease_id is None:
-            job_needs_reconciliation = job_needs_reconciliation or needed
+            job_needs_reconciliation = True
         else:
-            lease_jobs[lease_id] = lease_jobs.get(lease_id, False) or needed
+            lease_jobs[lease_id] = True
     for lease_id, needed in lease_jobs.items():
         if needed:
             _refresh_lease_steps(controller, lease_id, now)
@@ -243,13 +233,19 @@ def reconcile_slurm(
         return False
 
     _job_error(controller, job, None)
-    if running.process is not None and (
-        running.exit_seen_at is None or snapshot.snapshot_at < running.exit_seen_at
-    ):
-        return False
+    if running.process is not None:
+        if running.exit_seen_at is not None and snapshot.snapshot_at < running.exit_seen_at:
+            return False
+        if running.exit_seen_at is None and not job.get("slurm_step_id"):
+            return False
     if running.last_absence_snapshot_at != snapshot.snapshot_at:
         running.last_absence_snapshot_at = snapshot.snapshot_at
         running.absence_confirmations += 1
     # An unidentified launch gets a second snapshot to close the create/exit race.
-    required = 1 if job.get("slurm_step_id") else 2
+    required = (
+        1
+        if job.get("slurm_step_id")
+        and (running.process is None or running.exit_seen_at is not None)
+        else 2
+    )
     return running.absence_confirmations >= required

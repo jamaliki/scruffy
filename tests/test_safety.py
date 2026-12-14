@@ -2688,9 +2688,10 @@ class SlurmReleaseBarrierTests(unittest.TestCase):
         cancel.assert_called_once_with("240292", "240292.7")
         self.assertEqual(reserved, job["assignment"])
 
-    def test_reconciliation_queries_only_when_state_can_change(self) -> None:
-        with mock.patch("scruffy.slurm_runtime.live_steps") as live:
+    def test_reconciliation_checks_live_launchers_at_most_once_per_second(self) -> None:
+        with mock.patch("scruffy.slurm_runtime.live_steps", return_value=()) as live:
             refresh_slurm_snapshot(self.controller, 10)
+            refresh_slurm_snapshot(self.controller, 10.5)
         live.assert_not_called()
 
         job = {
@@ -2702,17 +2703,77 @@ class SlurmReleaseBarrierTests(unittest.TestCase):
         running = RunningProcess(self.process, "scruffy-token")
         self.controller.state["jobs"]["job-a"] = job
         self.controller.running["job-a"] = running
-        with mock.patch("scruffy.slurm_runtime.live_steps") as live:
+        with mock.patch("scruffy.slurm_runtime.live_steps", return_value=()) as live:
             refresh_slurm_snapshot(self.controller, 10)
-        live.assert_not_called()
+            refresh_slurm_snapshot(self.controller, 10.5)
+        live.assert_called_once_with("240292")
 
         job.pop("slurm_step_id")
         with mock.patch(
             "scruffy.slurm_runtime.live_steps", return_value=()
         ) as live:
-            refresh_slurm_snapshot(self.controller, 10)
+            refresh_slurm_snapshot(self.controller, 11)
         live.assert_called_once_with("240292")
-        self.assertEqual(10, self.controller.slurm_snapshot_at)
+        self.assertEqual(11, self.controller.slurm_snapshot_at)
+
+    def _hung_launcher(self):
+        job = job_image("job-hung", "gpu-3")
+        job.update(launch_token="scruffy-token", slurm_step_id="240292.7")
+        self.controller.state.update(allocation={"id": "240292"}, jobs={job["id"]: job})
+        self.process.poll.return_value = None
+        running = RunningProcess(self.process, "scruffy-token")
+        running.closed_streams.update({"stdout", "stderr"})
+        self.controller.running[job["id"]] = running
+        self.controller.slurm_steps = ()
+        self.controller.slurm_snapshot_at = 10
+        return job, running
+
+    def test_hung_launcher_uses_matched_accounting_after_two_absence_snapshots(self):
+        job, running = self._hung_launcher()
+        for code in (0, 7):
+            with self.subTest(code=code):
+                job, running = self._hung_launcher()
+                with (
+                    mock.patch("scruffy.lifecycle.refresh_slurm_snapshot"),
+                    mock.patch("scruffy.lifecycle.expand_slurm_hostnames", return_value=("gpu-3",)),
+                    mock.patch("scruffy.lifecycle.signal_process") as signal,
+                    mock.patch("scruffy.lifecycle.completed_step", return_value=SlurmStepResult(
+                        "COMPLETED" if code == 0 else "FAILED", code, "scruffy-token", "gpu-3")) as accounting,
+                ):
+                    poll_processes(self.controller)
+                    accounting.assert_not_called()
+                    self.controller.slurm_snapshot_at = 11
+                    poll_processes(self.controller)
+                self.assertEqual("succeeded" if code == 0 else "failed", job["state"])
+                self.assertEqual(code, job["exit_code"])
+                signal.assert_called_once()
+                self.assertIsNone(running.process)
+
+    def test_hung_launcher_stays_reserved_without_matching_terminal_accounting(self):
+        for result in (None, SlurmStepResult("COMPLETED", 0, "other", "gpu-3"),
+                       SlurmStepResult("COMPLETED", 0, "scruffy-token", "gpu-4")):
+            with self.subTest(result=result):
+                job, running = self._hung_launcher()
+                with (
+                    mock.patch("scruffy.lifecycle.refresh_slurm_snapshot"),
+                    mock.patch("scruffy.lifecycle.expand_slurm_hostnames", side_effect=lambda nodes: (nodes,)),
+                    mock.patch("scruffy.lifecycle.signal_process") as signal,
+                    mock.patch("scruffy.lifecycle.completed_step", return_value=result),
+                ):
+                    poll_processes(self.controller)
+                    self.controller.slurm_snapshot_at = 11
+                    poll_processes(self.controller)
+                self.assertEqual("running", job["state"])
+                self.assertIsNotNone(running.process)
+                signal.assert_not_called()
+
+    def test_live_step_never_releases_a_hung_launcher_from_accounting(self):
+        job, _ = self._hung_launcher()
+        self.controller.slurm_steps = (SlurmStep("240292.7", "scruffy-token", "gpu-3"),)
+        with mock.patch("scruffy.lifecycle.refresh_slurm_snapshot"), mock.patch("scruffy.lifecycle.completed_step") as accounting:
+            poll_processes(self.controller)
+        accounting.assert_not_called()
+        self.assertEqual("running", job["state"])
 
     def test_reattached_step_is_polled_until_it_disappears(self) -> None:
         job = {

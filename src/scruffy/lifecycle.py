@@ -1207,7 +1207,7 @@ def poll_processes(controller: Controller) -> None:
             ):
                 continue
             slurm_absent = reconcile_slurm(controller, job, running)
-            if slurm_absent and running.process is None and returncode is None:
+            if slurm_absent and returncode is None:
                 returncode = _recovered_returncode(controller, job, running)
                 if returncode is None and not job.get("slurm_step_id"):
                     running.final_state = "lost"
@@ -1346,6 +1346,14 @@ def _recovered_returncode(
     running.last_accounting_snapshot_at = snapshot_at
     try:
         result = completed_step(str(job["slurm_step_id"]))
+        if result is not None and running.process is not None:
+            assignment = Assignment.from_dict(job["assignment"])
+            expected_nodes = tuple(sorted(item.node for item in assignment.reservations))
+            if (
+                result.name != job.get("launch_token")
+                or tuple(sorted(expand_slurm_hostnames(result.nodes or ""))) != expected_nodes
+            ):
+                raise ValueError("Completed Slurm accounting differs from the live launch identity")
     except Exception as exc:
         error = str(exc)
         if job.get("reconciliation_error") != error:
@@ -1362,11 +1370,29 @@ def _recovered_returncode(
         return None
     if result is None:
         return None
+    if running.process is not None and not _reap_completed_launcher(running):
+        return None
     job.pop("reconciliation_error", None)
     job["slurm_state"] = result.state
     job["pending_returncode"] = result.returncode
     running.exit_seen_at = time.monotonic()
     return result.returncode
+
+
+def _reap_completed_launcher(running: RunningProcess) -> bool:
+    """Stop only the local launcher after Slurm has proved its step complete."""
+    process = running.process
+    if process is None:
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        signal_process(process, sig)
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            continue
+        running.process = None
+        return True
+    return False
 
 
 def begin_shutdown(controller: Controller) -> None:

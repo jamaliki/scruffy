@@ -5,6 +5,15 @@ clients. The controller snapshot is authoritative for lifecycle and resource
 ownership. Journal events are ordered notifications; the snapshot may already
 include the effects of returned events.
 
+A Slurm step can finish while its local `srun` client remains alive. The
+controller checks active steps at most once per second per allocation. It
+retains the reservation until two fresh snapshots show the known step absent
+and terminal accounting matches the launch token and assigned nodes. It can
+then stop the local launcher and use Slurm's exit code. A live step, failed
+query, missing accounting or mismatched identity cannot release resources.
+The controller keeps `--wait-for-children`; it never cancels the outer hold
+to resolve a launcher that remains alive after its step ends.
+
 The controller also publishes `cursor.json`, a small atomic sidecar containing
 the queue identity and committed journal watermark. Observers use it for
 polling so idle long-polls do not repeatedly decode the potentially large
