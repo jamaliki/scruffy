@@ -866,6 +866,8 @@ release its resources. Slurm writes job logs directly to the shared queue root,
 so output does not depend on the lifetime of the original controller process.
 Launcher output is retained in those logs too, including an `srun` error
 before any worker step exists; Slurm appends instead of truncating it.
+Nested launches discard inherited node, CPU and GPU capacity fields and let
+Slurm resolve the selected job, so a one-node controller can launch a larger step.
 Every same-allocation restart begins with launches paused: queued jobs remain
 durable and dependencies may resolve, but nothing new starts until an operator
 checks the recovered state and runs `scruffy --root "$SCRUFFY_ROOT" resume`.

@@ -22,7 +22,8 @@ from ._compat import UTC
 from .models import NodeInventory, validate_inventory
 
 # SchedMD documents these as outer allocation, array, cluster, or submission
-# metadata. ``build_srun_argv`` pins the few that are also accepted as options
+# metadata. Capacity fields can describe the controller's step, so do not
+# export them to nested srun. ``build_srun_argv`` pins the identity options
 # (job ID, job name, and node count), so their inherited values cannot steer the
 # child step.
 _ALLOCATION_ENVIRONMENT_KEYS = frozenset(
@@ -37,16 +38,11 @@ _ALLOCATION_ENVIRONMENT_KEYS = frozenset(
         "SLURM_CONF",
         "SLURM_JOBID",  # Legacy spelling of SLURM_JOB_ID.
         "SLURM_JOB_ACCOUNT",
-        "SLURM_JOB_CPUS_PER_NODE",
         "SLURM_JOB_DEPENDENCY",
         "SLURM_JOB_END_TIME",
-        "SLURM_JOB_GPUS",
         "SLURM_JOB_ID",
         "SLURM_JOB_LICENSES",
         "SLURM_JOB_NAME",
-        "SLURM_JOB_NODELIST",
-        "SLURM_JOB_NODES",
-        "SLURM_JOB_NUM_NODES",
         "SLURM_JOB_PARTITION",
         "SLURM_JOB_QOS",
         "SLURM_JOB_RESERVATION",
@@ -503,8 +499,10 @@ def build_srun_environment(
     A controller launched inside a Slurm step inherits that step's rank,
     binding, memory, GPU, task, and ``srun`` option variables. Passing those
     variables to a child ``srun`` can override or constrain the child's
-    explicit resource request. Preserve only outer-allocation identity,
-    capacity, and provenance. The generated command explicitly overrides the
+    explicit resource request. Even JOB_NUM_NODES can describe the one-node
+    controller step and make a two-node request fail before step creation.
+    Preserve only allocation identity and provenance; srun obtains capacity
+    from the explicitly selected job. The generated command overrides the
     allocation variables that are also accepted as ``srun`` inputs and asks
     Slurm to export every remaining variable to the worker.
     """

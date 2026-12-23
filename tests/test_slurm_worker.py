@@ -32,6 +32,23 @@ from scruffy.worker import (
 
 
 class SlurmArgumentTests(unittest.TestCase):
+    def test_nested_srun_drops_one_node_controller_capacity(self) -> None:
+        environment = build_srun_environment({
+            "SLURM_JOB_ID": "982589", "SLURM_JOB_END_TIME": "1798412751",
+            "SLURM_JOB_NUM_NODES": "1", "SLURM_JOB_NODES": "1",
+            "SLURM_JOB_NODELIST": "gpu-15", "SLURM_JOB_CPUS_PER_NODE": "1",
+            "SLURM_JOB_GPUS": "", "SLURM_STEP_NODELIST": "gpu-15",
+        })
+        self.assertEqual({"SLURM_JOB_ID": "982589", "SLURM_JOB_END_TIME": "1798412751"}, environment)
+        argv = build_srun_argv(
+            slurm_job_id="982589", name="two-node", assignment_file=Path("assignment.json"),
+            stdout_file=Path("stdout.log"), stderr_file=Path("stderr.log"),
+            node_names=["gpu-16", "gpu-19"], gpus_per_node=8,
+            cpus_per_node=112, memory_gb_per_node=1580,
+        )
+        self.assertIn("--nodes=2", argv)
+        self.assertIn("--ntasks=2", argv)
+
     def test_multi_node_srun_argv_is_exact(self) -> None:
         assignment_file = Path("/shared/scruffy/jobs/job-1/assignment.json")
 
@@ -259,11 +276,6 @@ class SlurmArgumentTests(unittest.TestCase):
                 "PATH": "/usr/bin",
                 "SLURM_JOB_ID": "263105",
                 "SLURM_JOBID": "263105",
-                "SLURM_JOB_NODELIST": "gpu-[0,5,8,13]",
-                "SLURM_JOB_NODES": "gpu-[0,5,8,13]",
-                "SLURM_JOB_NUM_NODES": "4",
-                "SLURM_JOB_CPUS_PER_NODE": "112(x4)",
-                "SLURM_JOB_GPUS": "0,1,2,3,4,5,6,7",
                 "SLURM_JOB_END_TIME": "1786150800",
                 "SLURM_CLUSTER_NAME": "tokyo",
                 "SLURM_CONF": "/etc/slurm/slurm.conf",
