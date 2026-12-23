@@ -483,6 +483,7 @@ def build_srun_argv(
             "--wait-for-children",
             "--export=ALL",
             "--label",
+            "--open-mode=append",
             f"--output={stdout_file}",
             f"--error={stderr_file}",
             sys.executable,

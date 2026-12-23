@@ -68,6 +68,7 @@ class SlurmArgumentTests(unittest.TestCase):
                 "--wait-for-children",
                 "--export=ALL",
                 "--label",
+                "--open-mode=append",
                 "--output=/shared/scruffy/jobs/job-1/stdout.log",
                 "--error=/shared/scruffy/jobs/job-1/stderr.log",
                 sys.executable,

@@ -7,6 +7,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -641,21 +642,16 @@ def start_job(
             stdout_file,
             stderr_file,
         )
-        process = subprocess.Popen(
-            argv,
-            stdout=(
-                subprocess.DEVNULL
-                if controller.launcher == "slurm"
-                else subprocess.PIPE
-            ),
-            stderr=(
-                subprocess.DEVNULL
-                if controller.launcher == "slurm"
-                else subprocess.PIPE
-            ),
-            env=environment,
-            start_new_session=True,
-        )
+        with ExitStack() as streams:
+            # srun can fail before a step or worker exists. Keep its diagnostics
+            # in the same durable logs rather than discarding the only error.
+            stdout = stderr = subprocess.PIPE
+            if controller.launcher == "slurm":
+                stdout = streams.enter_context(stdout_file.open("ab"))
+                stderr = streams.enter_context(stderr_file.open("ab"))
+            process = subprocess.Popen(
+                argv, stdout=stdout, stderr=stderr, env=environment, start_new_session=True,
+            )
     except Exception as exc:
         _fail_unlaunched(controller, job, assignment, exc)
         return

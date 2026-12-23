@@ -864,6 +864,8 @@ are matched back to live steps and their assignments remain owned. Completed
 reattached steps are resolved through Slurm accounting; only a step that Slurm proves absent can
 release its resources. Slurm writes job logs directly to the shared queue root,
 so output does not depend on the lifetime of the original controller process.
+Launcher output is retained in those logs too, including an `srun` error
+before any worker step exists; Slurm appends instead of truncating it.
 Every same-allocation restart begins with launches paused: queued jobs remain
 durable and dependencies may resolve, but nothing new starts until an operator
 checks the recovered state and runs `scruffy --root "$SCRUFFY_ROOT" resume`.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,31 @@ def _assignment() -> Assignment:
 
 
 class LaunchReplayTests(unittest.TestCase):
+    def test_slurm_launcher_error_survives_without_a_worker_or_step(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "queue"
+            allocation = AllocationIncarnation("allocation", 0, INVENTORY)
+            _write_queue(root, allocation, _job(root))
+            controller = _initialize_controller(
+                root=root, inventory=INVENTORY, launcher="slurm",
+                allocation_id="allocation", slurm_job_id="allocation",
+                allocation_incarnation=allocation, poll_interval=0.1,
+                cancel_grace=0, gpu_health_mode="off",
+            )
+            try:
+                command = [sys.executable, "-c",
+                           "import sys; print('srun rejected the step', file=sys.stderr); sys.exit(1)"]
+                with mock.patch("scruffy.lifecycle._launch_arguments", return_value=(command, None)):
+                    start_job(controller, controller.state["jobs"]["launch"], _assignment())
+                process = controller.running["launch"].process
+                self.assertIsNotNone(process)
+                self.assertEqual(process.wait(timeout=10), 1)
+                self.assertIn("srun rejected the step", (root / "jobs/launch/stderr.log").read_text())
+                self.assertIsNone(process.stderr)  # durable descriptors, not controller-owned pipes
+                self.assertFalse((root / "jobs/launch/runtime-placement-0.json").exists())
+            finally:
+                controller.journal.close()
+
     def test_same_allocation_id_new_incarnation_rejects_stale_launch_record(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "queue"
