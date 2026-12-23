@@ -980,6 +980,19 @@ def load_recovered_state(root: Path) -> dict[str, Any]:
     return state
 
 
+def apply_pool_command(state: dict[str, Any], record: dict[str, Any]) -> None:
+    """Record pool settings changed by a command, for clients and for a restart."""
+
+    state["lease_pool_command"] = copy.deepcopy(record)
+    allocation = state.get("allocation")
+    if not isinstance(allocation, dict):
+        return
+    if record["current"] is None:
+        allocation.pop("lease_settings", None)
+    else:
+        allocation["lease_settings"] = copy.deepcopy(record["current"])
+
+
 def apply_lease_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     """Replay one lease transition from its complete lease or pool image."""
 
@@ -988,6 +1001,8 @@ def apply_lease_event(state: dict[str, Any], event: dict[str, Any]) -> None:
         return
     if event.get("kind") == "lease.autoscale":
         state["lease_autoscale"] = copy.deepcopy(data.get("autoscale"))
+    if event.get("kind") == "lease.pools_changed":
+        apply_pool_command(state, data["lease_pool_command"])
     lease = data.get("lease")
     if isinstance(lease, dict) and isinstance(lease.get("lease_id"), str):
         leases = state.setdefault("leases", {})

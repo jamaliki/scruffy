@@ -994,19 +994,41 @@ projects that may use extra capacity, and check the partition, job QoS, GPU
 type, and Slurm limits before enabling the file. The example permits up to
 two one-node leases with eight H100s, 112 CPUs, and 1,280 GiB each. Each lease
 lasts at most three hours and accepts jobs of at most one hour. The 48-GPU
-limit counts running and pending Slurm jobs across the user account. It
-matches six eight-GPU nodes in this example; Slurm still enforces its own node
+limit counts running and pending Slurm jobs across the user account, except
+jobs held in Slurm until someone releases them. It matches six eight-GPU nodes in this example; Slurm still enforces its own node
 and account limits.
 
 ```bash
 scruffy --root "$SCRUFFY_ROOT" serve --pools /shared/config/pools.json
 ```
 
-Without `--pools`, Scruffy never requests leases. The controller reads the file
-at startup. To change the policy on an existing queue, plan a restart in the
-same allocation, inspect the recovered jobs while launches are paused, then
-run `scruffy resume`. If the new config removes a pool, its leases stop
-accepting new jobs and return to Slurm after their last job finishes.
+Check the file against a queue first. This changes nothing and submits nothing:
+
+```bash
+scruffy --root "$SCRUFFY_ROOT" pools check pools.json --slurm
+```
+
+It counts the waiting jobs each pool would take and the reasons it refuses the
+others: `names_nodes`, `time_limit_required`, `time_limit_too_long`,
+`project_scope` or `request_cannot_fit`. A job with `allowed_nodes` never gets
+a new lease. Use `exclude_nodes` to keep a job off some nodes instead. With
+`--slurm`, the report also shows whether Slurm accepts the shape of each lease
+and when it predicts a start.
+
+Turn pools on, change them or turn them off on a running controller:
+
+```bash
+scruffy --root "$SCRUFFY_ROOT" pools set pools.json --wait
+scruffy --root "$SCRUFFY_ROOT" pools off --wait
+```
+
+Running jobs are not touched. When a change removes a pool, its leases stop
+accepting new jobs and return to Slurm after their last job finishes. The
+change survives a restart with the same `--pools` argument, or with none if
+there was none. A restart with a different pools file uses that file. A
+controller older than these commands rejects them; `--wait` then exits with
+status 1 and shows no `state`. Without `--pools` or `pools set`, Scruffy never
+requests leases.
 
 For each job, Scruffy tries the primary and attached holds before elastic
 capacity, unless a valid `inherit_slot` hand-off applies. It reuses busy
@@ -1019,6 +1041,10 @@ steps for restart recovery.
 
 With `start_within_seconds`, Scruffy checks the expected start with
 `sbatch --test-only` and withdraws pending leases that miss the window.
+Some clusters predict a start many hours away even with idle nodes. The pool
+then never grows, and `pools check --slurm` reports `start_too_late`. Leave
+`start_within_seconds` out there: a lease waits in the Slurm queue until a node
+is free, and Scruffy withdraws it once no waiting job needs it.
 Slurm QoS or association denials also withdraw a pending lease and back off
 the pool for `backoff_seconds`. Scruffy counts a releasing lease against
 the pool's `max_leases` and `max_gpus` until Slurm confirms it ended.

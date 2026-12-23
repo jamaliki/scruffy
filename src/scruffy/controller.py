@@ -36,6 +36,7 @@ from .lease_runtime import (
     advance_releases,
     attach_lease,
     change_hold_drain,
+    change_pools,
     find_lease,
     lease_command_outcome,
     observe_leases,
@@ -55,6 +56,7 @@ from .leases import (
     lease_placement_reason,
     parse_time,
     pool_accepts,
+    restored_lease_settings,
 )
 from .lifecycle import (
     begin_shutdown,
@@ -212,6 +214,7 @@ COMMAND_OUTCOME_KINDS = {
     "lease.releasing",
     "lease.release_ignored",
     "lease.placement_changed",
+    "lease.pools_changed",
     "evacuation.awaiting_hold",
 }
 
@@ -325,6 +328,13 @@ def _initialize_controller(
                 "active Slurm job allocation incarnation differs; refusing unsafe recovery"
             )
     live_lease_jobs, ended_lease_jobs = _partition_lease_jobs(state, lease_active)
+    startup_lease_settings = lease_settings
+    if launcher == "slurm":
+        lease_settings, from_command = restored_lease_settings(
+            state.get("lease_pool_command"), startup_lease_settings
+        )
+        if not from_command:
+            state.pop("lease_pool_command", None)
 
     journal = open_journal(root, int(state.get("journal_generation", 0)))
     messages: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
@@ -348,6 +358,7 @@ def _initialize_controller(
         legacy_report_projects=legacy_report_projects,
         gpu_health_interval=gpu_health_interval,
         lease_settings=lease_settings,
+        startup_lease_settings=startup_lease_settings,
         health_worker_release_sha256=worker_release,
         health_step_name=(
             f"scruffy-health-{allocation_incarnation.fingerprint_sha256[:12]}-{worker_release[:12]}"
@@ -3223,6 +3234,8 @@ def _ingest_commands(
                 handled.append((source, command, attach_lease(controller, command)))
             elif command.get("kind") == "lease.release":
                 handled.append((source, command, release_lease(controller, command)))
+            elif command.get("kind") == "lease.pools":
+                handled.append((source, command, change_pools(controller, command)))
             elif command.get("kind") == "hold.placement":
                 handled.append((source, command, change_hold_drain(controller, command)))
             elif command.get("kind") in {"evacuate", "evacuate_to_hold", "evacuate_hold", "lease.swap"}:
@@ -3686,7 +3699,7 @@ def _discard_journaled_commands(controller: Controller) -> None:
                     if event.get("kind") == "command.rejected"
                     else {"state": "drained" if data.get("draining") else "resumed"}
                 )
-            elif command.get("kind") in {"lease.attach", "lease.release"}:
+            elif command.get("kind") in {"lease.attach", "lease.release", "lease.pools"}:
                 outcome = lease_command_outcome(event.get("kind"), data)
             else:
                 outcome = None

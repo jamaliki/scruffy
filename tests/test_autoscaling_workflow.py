@@ -9,27 +9,42 @@ from itertools import count
 from pathlib import Path
 from unittest import mock
 
-from scruffy.client import attach_lease, leases, submit_workflow
-from scruffy.controller import _apply_tick, _initialize_controller, _serve
+from scruffy.client import (
+    attach_lease,
+    check_pools,
+    explain,
+    leases,
+    set_pools,
+    submit_workflow,
+    wait_for_command,
+)
+from scruffy.controller import (
+    _apply_tick,
+    _discard_journaled_commands,
+    _initialize_controller,
+    _serve,
+)
 from scruffy.lease_runtime import plan_and_apply_leases
 from scruffy.leases import format_time, load_lease_settings
 from scruffy.lifecycle import schedule
 from scruffy.models import NodeInventory, ResourceRequest
 from scruffy.slurm import AllocationIncarnation, SlurmJobObservation, SlurmStep
 from scruffy.state import group_commit
-from scruffy.storage import load_state
+from scruffy.storage import load_state, submit_command
 
 
 def node(name):
     return NodeInventory(name, tuple(range(8)), 112, 1280)
 
 
-def task(root, name, gpus, cpus, memory, seconds, needs=()):
+def task(root, name, gpus, cpus, memory, seconds, needs=(), **constraints):
     return {
         "task_id": name,
         "argv": ["true"],
         "cwd": str(root),
-        "resources": ResourceRequest(1, gpus, cpus, memory, time_limit_seconds=seconds).to_dict(),
+        "resources": ResourceRequest(
+            1, gpus, cpus, memory, time_limit_seconds=seconds, **constraints
+        ).to_dict(),
         "needs": [{"task_id": dependency, "condition": "succeeded"} for dependency in needs],
     }
 
@@ -84,6 +99,16 @@ class AutoscalingWorkflowTests(unittest.TestCase):
         settings = load_lease_settings(
             Path(__file__).resolve().parents[1] / "examples" / "pools.json"
         )
+        self.settings = replace(settings, observe_interval_seconds=1)
+        self.start(self.settings)
+        attach_lease(self.root, "200", request_id="attach-hold")
+        self.tick()
+        self.submit_flow(
+            "train", [task(self.root, f"train-{i}", 8, 112, 1280, None) for i in range(4)]
+        )
+        self.tick()
+
+    def start(self, settings):
         self.controller = _initialize_controller(
             root=self.root,
             inventory=self.inventories["100"],
@@ -94,15 +119,21 @@ class AutoscalingWorkflowTests(unittest.TestCase):
             poll_interval=0.1,
             cancel_grace=0,
             gpu_health_mode="off",
-            lease_settings=replace(settings, observe_interval_seconds=1),
+            lease_settings=settings,
         )
         self.addCleanup(self.controller.journal.close)
-        attach_lease(self.root, "200", request_id="attach-hold")
+
+    def restart(self, settings):
+        self.controller.journal.close()
+        self.start(settings)
+        self.controller.state["launches_paused"] = False
+
+    def pools(self, settings, name):
+        """Send one pools command and return its receipt's outcome."""
+
+        set_pools(self.root, settings, request_id=name)
         self.tick()
-        self.submit_flow(
-            "train", [task(self.root, f"train-{i}", 8, 112, 1280, None) for i in range(4)]
-        )
-        self.tick()
+        return wait_for_command(self.root, name, timeout=0)["outcome"]
 
     def discover(self, slurm_job_id, **caps):
         inventory = self.inventories[slurm_job_id]
@@ -230,6 +261,135 @@ class AutoscalingWorkflowTests(unittest.TestCase):
                 "ineligible_jobs": 1,
             },
             leases(self.root)["autoscale"],
+        )
+
+    def test_jobs_held_in_slurm_leave_the_gpu_budget_alone(self) -> None:
+        self.slurm["300"] = SlurmJobObservation(
+            "300", "later", "PENDING", reason="JobHeldUser", gpus=80
+        )
+        self.queue_stage()
+        self.submit.assert_called_once()
+        self.assertEqual(40, leases(self.root)["autoscale"]["committed_gpus"])
+
+    def test_pools_can_be_turned_on_and_off_without_a_restart(self) -> None:
+        self.restart(None)
+        self.queue_stage()
+        self.submit.assert_not_called()
+        self.assertEqual(
+            {"state": "pools_changed", "enabled_pools": ["h100-3h"]},
+            self.pools(self.settings, "on"),
+        )
+        self.tick()
+        self.submit.assert_called_once()
+        self.grant("701")
+        self.assertEqual("starting", self.flow("readout")["stage"]["state"])
+
+        self.assertEqual(
+            {"state": "pools_changed", "enabled_pools": []}, self.pools(None, "off")
+        )
+        self.tick()
+        elastic = next(item for item in leases(self.root)["live"] if item["kind"] == "elastic")
+        self.assertEqual(("releasing", "pool_disabled"), (elastic["state"], elastic["reason"]))
+        self.cancel.assert_not_called()
+        self.assertIsNone(leases(self.root)["autoscale"])
+        self.finish([self.flow("readout")["stage"]])
+        self.cancel.assert_called_once_with("701")
+
+    def test_pools_command_waits_for_a_fresh_slurm_query(self) -> None:
+        self.restart(None)
+        self.queue_stage()
+        self.controller.user_gpus_in_use = 0
+        self.slurm["300"] = SlurmJobObservation("300", "unrelated", "PENDING", gpus=16)
+        self.pools(self.settings, "on")
+        self.tick()
+        self.submit.assert_not_called()
+        self.assertEqual(48, leases(self.root)["autoscale"]["committed_gpus"])
+
+    def test_a_pools_command_survives_a_restart_until_the_startup_file_changes(self) -> None:
+        def names():
+            settings = self.controller.lease_settings
+            return [pool.name for pool in settings.pools] if settings else None
+
+        renamed = replace(
+            self.settings, pools=(replace(self.settings.pools[0], name="live"),)
+        )
+        self.pools(renamed, "rename")
+        self.assertEqual(["live"], names())
+        self.restart(self.settings)
+        self.assertEqual(["live"], names())
+        self.assertEqual("live", load_state(self.root)["allocation"]["lease_settings"]["pools"][0]["name"])
+
+        self.pools(None, "off")
+        self.restart(self.settings)
+        self.assertIsNone(names())
+        self.assertNotIn("lease_settings", load_state(self.root)["allocation"])
+
+        self.restart(replace(self.settings, max_total_gpus=40))
+        self.assertEqual(["h100-3h"], names())
+        self.assertNotIn("lease_pool_command", load_state(self.root))
+        self.restart(None)
+        self.assertIsNone(names())
+
+    def test_a_pools_command_is_replayed_once_after_a_crash(self) -> None:
+        self.restart(None)
+        set_pools(self.root, self.settings, request_id="on")
+        with (
+            mock.patch("scruffy.controller.acknowledge_commands"),
+            mock.patch("scruffy.state.commit_snapshot"),
+        ):
+            self.tick()
+        self.restart(None)
+        self.assertEqual(["h100-3h"], [p.name for p in self.controller.lease_settings.pools])
+        _discard_journaled_commands(self.controller)
+        self.assertEqual(
+            {"state": "pools_changed", "enabled_pools": ["h100-3h"]},
+            wait_for_command(self.root, "on", timeout=0)["outcome"],
+        )
+
+    def test_invalid_pools_command_keeps_the_current_pools(self) -> None:
+        submit_command(self.root, {"kind": "lease.pools", "request_id": "bad", "settings": {"pool": []}})
+        self.tick()
+        outcome = wait_for_command(self.root, "bad", timeout=0)["outcome"]
+        self.assertEqual("rejected", outcome["state"])
+        self.assertIn("unknown keys", outcome["reason"])
+        self.assertEqual(self.settings, self.controller.lease_settings)
+
+    def test_check_and_explain_say_why_a_pool_refuses_a_job(self) -> None:
+        self.submit_flow(
+            "readout",
+            [
+                task(self.root, "fits", 1, 14, 128, 3600),
+                task(self.root, "pinned", 1, 14, 128, 3600, allowed_nodes=("p1",)),
+                task(self.root, "elsewhere", 1, 14, 128, 3600, exclude_nodes=("p1", "p2")),
+                task(self.root, "untimed", 1, 14, 128, None, ("fits",)),
+                task(self.root, "long", 1, 14, 128, 3601, ("fits",)),
+            ],
+        )
+        self.submit_flow("train2", [task(self.root, "other", 1, 14, 128, 60)])
+        self.tick()
+        before = load_state(self.root)
+        result = check_pools(self.root, self.settings)
+        self.assertEqual(before, load_state(self.root))
+        self.assertEqual((6, 2), (result["waiting_jobs"], result["covered_jobs"]))
+        self.assertEqual(
+            {
+                "h100-3h": {
+                    "accepts": 2,
+                    "refuses": {
+                        "names_nodes": 1,
+                        "project_scope": 1,
+                        "time_limit_required": 1,
+                        "time_limit_too_long": 1,
+                    },
+                }
+            },
+            result["pools"],
+        )
+        self.assertEqual(4, len(result["uncovered"]))
+        flow = self.flow("readout")
+        self.assertEqual(
+            [{"pool": "h100-3h", "fits": False, "reason": "names_nodes"}],
+            explain(self.root, flow["pinned"]["id"])["pool_options"],
         )
 
     def test_slurm_node_quota_withdraws_the_request_and_backs_off(self) -> None:

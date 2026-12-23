@@ -577,12 +577,53 @@ def pool_accepts(pool: PoolConfig, request: ResourceRequest, project_id: str) ->
     are enforced when the granted lease is placed on.
     """
 
-    return (
-        request.allowed_nodes is None
-        and pool.accepts_time_limit(request.time_limit_seconds, pool.time_limit_seconds)
-        and job_project_allowed(pool.projects, project_id)
-        and request_can_ever_fit(pool.virtual_inventory("shape"), request)
-    )
+    return pool_refusal(pool, request, project_id) is None
+
+
+def pool_refusal(pool: PoolConfig, request: ResourceRequest, project_id: str) -> str | None:
+    """Return the reason no lease from this pool could ever run a job, or None."""
+
+    if request.allowed_nodes is not None:
+        return "names_nodes"
+    if not job_project_allowed(pool.projects, project_id):
+        return "project_scope"
+    if request.time_limit_seconds is None:
+        return "time_limit_required"
+    if not pool.accepts_time_limit(request.time_limit_seconds, pool.time_limit_seconds):
+        return "time_limit_too_long"
+    if not request_can_ever_fit(pool.virtual_inventory("shape"), request):
+        return "request_cannot_fit"
+    return None
+
+
+def pool_options(
+    settings: LeaseSettings, request: ResourceRequest, project_id: str
+) -> list[dict[str, Any]]:
+    """Explain, for each pool, whether it could request a lease for this job."""
+
+    return [
+        {"pool": pool.name, "fits": reason is None, "reason": reason}
+        for pool in settings.pools
+        for reason in (pool_refusal(pool, request, project_id),)
+    ]
+
+
+def restored_lease_settings(
+    record: object, startup: LeaseSettings | None
+) -> tuple[LeaseSettings | None, bool]:
+    """Return the settings a starting controller uses, and whether a command set them.
+
+    ``record`` is the last ``pools set`` or ``pools off``. It survives a
+    restart with the same startup pools. Starting with a different pools file
+    is a newer decision and replaces it.
+    """
+
+    if not isinstance(record, Mapping):
+        return startup, False
+    if record.get("startup") != (startup.to_dict() if startup is not None else None):
+        return startup, False
+    current = record.get("current")
+    return (lease_settings_from_dict(current) if current is not None else None), True
 
 
 def lease_view(lease: Mapping[str, Any], now: float, used_gpus: int = 0) -> dict[str, Any]:

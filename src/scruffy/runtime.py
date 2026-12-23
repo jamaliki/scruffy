@@ -156,6 +156,8 @@ class Controller:
     # Satellite allocations. ``lease_settings`` is None without a pools file;
     # attached leases still work then.
     lease_settings: LeaseSettings | None = None
+    # What ``serve`` was started with; ``lease.pools`` commands leave it alone.
+    startup_lease_settings: LeaseSettings | None = None
     lease_steps: dict[str, LeaseSteps] = field(default_factory=dict)
     last_lease_observation: float = 0.0
     last_swap_check: float = float("-inf")

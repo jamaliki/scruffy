@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -609,6 +610,66 @@ class HubCliTests(unittest.TestCase):
                 rejected = main(["--root", str(root), "serve", "--hub", "--slurm-job-id", "1"])
             self.assertNotEqual(0, rejected)
             self.assertIn("--hub has no primary allocation", stderr.getvalue())
+
+    def test_pools_check_reports_what_slurm_would_do_with_each_pool(self) -> None:
+        from scruffy.cli import main
+
+        names = ("accepted", "late", "refused")
+        document = {
+            "v": 1,
+            "pools": [{**POOL, "name": name} for name in names],
+        }
+        document["pools"][0].pop("start_within_seconds", None)
+        document["pools"][1]["start_within_seconds"] = 300
+        answers = [
+            time.time() + 80000,
+            time.time() + 80000,
+            subprocess.CalledProcessError(1, "sbatch", stderr="allocation failure: no such node\n"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "queue"
+            pools = Path(temporary) / "pools.json"
+            pools.write_text(json.dumps(document))
+            _write_hub_queue(root, [_queued_job(root, "timed", time_limit=600)])
+            with (
+                mock.patch("scruffy.lease_runtime.probe_lease_start", side_effect=answers) as probe,
+                mock.patch("scruffy.lease_runtime.submit_lease") as submit,
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(
+                    0, main(["--root", str(root), "pools", "check", str(pools), "--slurm"])
+                )
+        submit.assert_not_called()
+        self.assertEqual(3, probe.call_count)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual((1, 1), (result["waiting_jobs"], result["covered_jobs"]))
+        self.assertEqual(
+            {
+                "accepted": (True, None),
+                "late": (False, "start_too_late"),
+                "refused": (False, "allocation failure: no such node"),
+            },
+            {
+                name: (answer["would_request"], answer.get("reason"))
+                for name, answer in result["slurm"].items()
+            },
+        )
+
+    def test_pools_set_and_off_write_one_command_each(self) -> None:
+        from scruffy.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "queue"
+            pools = Path(temporary) / "pools.json"
+            pools.write_text(json.dumps({"v": 1, "pools": [POOL]}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                for arguments in (["set", str(pools), "--request-id", "on"], ["off", "--request-id", "off"]):
+                    self.assertEqual(0, main(["--root", str(root), "pools", *arguments]))
+            commands = {command["request_id"]: command for _, command in list_commands(root)}
+        self.assertEqual({"on", "off"}, set(commands))
+        self.assertEqual({"lease.pools"}, {command["kind"] for command in commands.values()})
+        self.assertEqual(_settings(), lease_settings_from_dict(commands["on"]["settings"]))
+        self.assertIsNone(commands["off"]["settings"])
 
 
 # ---------------------------------------------------------------------------

@@ -768,6 +768,12 @@ class SlurmJobObservation:
     def terminal(self) -> bool:
         return self.state in _TERMINAL_SLURM_JOB_STATES
 
+    @property
+    def held(self) -> bool:
+        """Return whether the job waits for someone to release it in Slurm."""
+
+        return self.state == "PENDING" and self.reason in {"JobHeldUser", "JobHeldAdmin"}
+
 
 def _slurm_number(value: object) -> int | None:
     """Decode a Slurm JSON number, including ``{set, infinite, number}``."""

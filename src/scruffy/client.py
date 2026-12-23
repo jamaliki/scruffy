@@ -13,12 +13,13 @@ from typing import Any
 
 from .bulk import cancel_preview, cancel_selector
 from .hold_swap import swap_plan
-from .leases import is_live, lease_settings_from_dict
+from .leases import LeaseSettings, is_live, lease_settings_from_dict, pool_options
 from .models import (
     DEFAULT_PROJECT,
     TERMINAL_JOB_STATES,
     NodeInventory,
     ResourceRequest,
+    is_system_job,
     job_project,
     normalize_priority,
     normalize_project_id,
@@ -512,6 +513,58 @@ def release_lease(
         command["request_id"] = stable
     request_id = submit_command(root, command)
     return {"request_id": request_id, "state": "lease_release_requested", "lease_id": lease_id}
+
+
+def set_pools(
+    root: Path, settings: LeaseSettings | None, *, request_id: str | None = None
+) -> dict[str, Any]:
+    """Replace the pools of a running controller, or turn them off with None."""
+
+    command: dict[str, Any] = {
+        "kind": "lease.pools",
+        "settings": settings.to_dict() if settings is not None else None,
+    }
+    stable = _lease_request_id(request_id)
+    if stable is None:
+        command["submitted_at"] = utc_now()
+    else:
+        command["request_id"] = stable
+    request_id = submit_command(root, command)
+    return {"request_id": request_id, "state": "pools_requested"}
+
+
+def check_pools(root: Path, settings: LeaseSettings) -> dict[str, Any]:
+    """Report which waiting jobs these pools could take, without changing anything."""
+
+    waiting = [
+        job
+        for job in status(root)["jobs"].values()
+        if job.get("state") in {"queued", "blocked"} and not is_system_job(job)
+    ]
+    accepted = {pool.name: 0 for pool in settings.pools}
+    refused: dict[str, dict[str, int]] = {pool.name: {} for pool in settings.pools}
+    uncovered = []
+    for job in waiting:
+        options = pool_options(settings, ResourceRequest.from_dict(job["request"]), job_project(job))
+        for option in options:
+            if option["fits"]:
+                accepted[option["pool"]] += 1
+            else:
+                reasons = refused[option["pool"]]
+                reasons[option["reason"]] = reasons.get(option["reason"], 0) + 1
+        if not any(option["fits"] for option in options):
+            uncovered.append(job)
+    return {
+        "waiting_jobs": len(waiting),
+        "covered_jobs": len(waiting) - len(uncovered),
+        "pools": {
+            name: {"accepts": count, "refuses": dict(sorted(refused[name].items()))}
+            for name, count in accepted.items()
+        },
+        "uncovered": [
+            {"job_id": job["id"], "name": job.get("name")} for job in uncovered[:20]
+        ],
+    }
 
 
 def change_hold_placement(

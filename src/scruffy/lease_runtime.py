@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import copy
 import os
+import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 from .lease_agent import heartbeat_path
@@ -25,6 +27,7 @@ from .leases import (
     format_time,
     is_live,
     lease_gpus,
+    lease_settings_from_dict,
     new_lease_id,
     parse_time,
     plan_leases,
@@ -51,7 +54,7 @@ from .slurm import (
     user_jobs,
 )
 from .slurm_runtime import lease_steps
-from .state import emit, ensure_committed, job_lease_id
+from .state import apply_pool_command, emit, ensure_committed, job_lease_id
 from .storage import atomic_write_json, utc_now
 
 HEARTBEAT_INTERVAL_SECONDS = 30
@@ -271,6 +274,7 @@ def lease_command_outcome(kind: object, data: object) -> dict[str, Any]:
         "lease.attach_ignored": "already_attached",
         "lease.releasing": "releasing",
         "lease.release_ignored": "ignored",
+        "lease.pools_changed": "pools_changed",
         "command.rejected": "rejected",
     }.get(str(kind), "unknown")
     outcome: dict[str, Any] = {"state": state}
@@ -280,6 +284,9 @@ def lease_command_outcome(kind: object, data: object) -> dict[str, Any]:
         outcome["slurm_job_id"] = lease["slurm_job_id"]
     if values.get("reason") is not None:
         outcome["reason"] = values["reason"]
+    if kind == "lease.pools_changed":
+        current = (values.get("lease_pool_command") or {}).get("current") or {}
+        outcome["enabled_pools"] = [pool["name"] for pool in current.get("pools", [])]
     return outcome
 
 
@@ -430,7 +437,10 @@ def observe_leases(controller: Controller) -> None:
     if controller.lease_observation_error is not None:
         controller.lease_observation_error = None
         _notice(controller, None, "", resolved=True)
-    controller.user_gpus_in_use = sum(job.gpus for job in observed if not job.terminal)
+    # A held job asks for nothing until someone releases it.
+    controller.user_gpus_in_use = sum(
+        job.gpus for job in observed if not job.terminal and not job.held
+    )
     controller.observed_lease_jobs = {
         job.name: job.job_id
         for job in observed
@@ -685,6 +695,43 @@ def report_autoscale(
         emit(controller, "lease.autoscale", data={"autoscale": status})
 
 
+def change_pools(controller: Controller, command: dict[str, Any]) -> dict[str, Any]:
+    """Replace the pool settings of a running controller.
+
+    A pool that disappears drains like one removed at a restart: its leases
+    take no new jobs and go back to Slurm after their last job.
+    """
+
+    request_id = command.get("request_id")
+    raw = command.get("settings")
+    try:
+        if controller.launcher != "slurm":
+            raise ValueError("leases require the Slurm launcher")
+        settings = lease_settings_from_dict(raw) if raw is not None else None
+    except ValueError as exc:
+        return _command_outcome(
+            controller, "command.rejected", {"request_id": request_id, "reason": str(exc)}
+        )
+    startup = controller.startup_lease_settings
+    controller.lease_settings = settings
+    # The last Slurm query may predate these pools, so growth waits for a new one.
+    controller.user_gpus_in_use = None
+    controller.last_lease_observation = float("-inf")
+    data = {
+        "request_id": request_id,
+        "lease_pool_command": {
+            "request_id": request_id,
+            "at": utc_now(),
+            "startup": startup.to_dict() if startup is not None else None,
+            "current": settings.to_dict() if settings is not None else None,
+        },
+    }
+    apply_pool_command(controller.state, data["lease_pool_command"])
+    outcome = _command_outcome(controller, "lease.pools_changed", data)
+    report_autoscale(controller)
+    return outcome
+
+
 def _growth_blocker(controller: Controller) -> str | None:
     if controller.stopping or controller.state.get("draining"):
         return "draining"
@@ -753,15 +800,12 @@ def plan_and_apply_leases(controller: Controller) -> None:
     )
 
 
-def _submit_lease(
-    controller: Controller, settings: LeaseSettings, pool: PoolConfig, trigger_job_id: str
-) -> bool:
-    """Journal and submit a lease, or return false to skip this pool for this pass."""
-
-    lease_id = new_lease_id()
-    argv = build_lease_sbatch_argv(
+def _lease_argv(
+    root: Path, settings: LeaseSettings, pool: PoolConfig, lease_id: str
+) -> list[str]:
+    return build_lease_sbatch_argv(
         lease_id=lease_id,
-        root=controller.root,
+        root=root,
         nodes=pool.nodes,
         gpus_per_node=pool.gpus_per_node,
         cpus_per_node=pool.cpus_per_node,
@@ -775,6 +819,41 @@ def _submit_lease(
         gpu_type=pool.gpu_type,
         extra_args=pool.sbatch_args,
     )
+
+
+def probe_pools(root: Path, settings: LeaseSettings) -> dict[str, dict[str, Any]]:
+    """Ask Slurm, with ``sbatch --test-only``, whether it would accept each pool's lease.
+
+    ``would_request`` is false when the controller could never grow the pool:
+    Slurm refuses the shape, or predicts a start outside ``start_within_seconds``.
+    """
+
+    result = {}
+    for pool in settings.pools:
+        answer: dict[str, Any] = {"would_request": True}
+        try:
+            estimated = probe_lease_start(_lease_argv(root, settings, pool, new_lease_id()))
+        except subprocess.CalledProcessError as exc:
+            answer = {"would_request": False, "reason": (exc.stderr or str(exc)).strip()}
+        except (OSError, subprocess.SubprocessError) as exc:
+            answer = {"would_request": None, "reason": f"probe_failed:{exc}"}
+        else:
+            if estimated is not None:
+                wait = max(0, round(estimated - time.time()))
+                answer["predicted_wait_seconds"] = wait
+                if pool.start_within_seconds is not None and wait > pool.start_within_seconds:
+                    answer.update(would_request=False, reason="start_too_late")
+        result[pool.name] = answer
+    return result
+
+
+def _submit_lease(
+    controller: Controller, settings: LeaseSettings, pool: PoolConfig, trigger_job_id: str
+) -> bool:
+    """Journal and submit a lease, or return false to skip this pool for this pass."""
+
+    lease_id = new_lease_id()
+    argv = _lease_argv(controller.root, settings, pool, lease_id)
     if pool.start_within_seconds is not None:
         try:
             estimated = probe_lease_start(argv)

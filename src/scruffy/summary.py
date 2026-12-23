@@ -15,7 +15,7 @@ from .health import (
 from .hold_swap import swap_reserved_jobs, swap_retry_request
 from .leases import (
     is_live, lease_inventory, lease_placement_reason, lease_settings_from_dict, lease_view,
-    parse_time, primary_placement_reason,
+    parse_time, pool_options, primary_placement_reason,
 )
 from .models import (
     ACTIVE_JOB_STATES,
@@ -766,6 +766,17 @@ def placement_options(state: dict[str, Any], job: dict[str, Any]) -> list[dict[s
     return options
 
 
+def pool_placement_options(state: dict[str, Any], job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Explain whether each configured pool could request a lease for a waiting job."""
+
+    config = (state.get("allocation") or {}).get("lease_settings")
+    if not config or job.get("state") not in {"queued", "blocked"} or not job.get("request"):
+        return []
+    return pool_options(
+        lease_settings_from_dict(config), ResourceRequest.from_dict(job["request"]), job_project(job)
+    )
+
+
 def _placement_option(state, job, hold, inventory, now, settings) -> dict[str, Any]:
     allocation = state.get("allocation") or {}
     lease_id = hold.get("lease_id")
@@ -864,5 +875,6 @@ def explain_job(state: dict[str, Any], job_id: str) -> dict[str, Any]:
         "conditions": conditions,
         "blockers": list(job.get("blockers") or []),
         "placement_options": placement_options(state, job),
+        "pool_options": pool_placement_options(state, job),
         "explanation": job.get("reason") or job.get("state"),
     }

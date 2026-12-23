@@ -55,6 +55,8 @@ falls back to `state.json`, preserving compatibility with older queue roots.
 | Clear GPU quarantine | `scruffy gpu-clear NODE UUID` | `clear_gpu_quarantine(...)` |
 | Re-probe automatic GPU quarantine | `scruffy gpu-reprobe NODE UUID` | `reprobe_gpu(...)` |
 | Leases, pools, and lease capacity | `scruffy leases` | `leases(root)`; MCP `resources()` |
+| Check a pools file; changes nothing | `scruffy pools check FILE [--slurm]` | `client.check_pools(root, settings)` |
+| Change or turn off pools without a restart | `scruffy pools set FILE`, `scruffy pools off` | `client.set_pools(root, settings)` |
 | Attach another allocation | `scruffy lease attach SLURM_JOB_ID` | `attach_lease(root, ...)` |
 | Ensure dedicated holds are attached | `scruffy lease ensure SLURM_JOB_ID ...` | `scruffy.ensure_holds(root, ids, ...)` |
 | Release a lease | `scruffy lease release LEASE_ID` | `release_lease(root, ...)` |
@@ -479,7 +481,10 @@ unrelated work.
 Lease commands report through `lease.attached`, `lease.attach_ignored`,
 `lease.releasing`, `lease.release_ignored`, or `command.rejected`, matched by
 `data.request_id`; their receipts carry an `outcome` with `state` and
-`lease_id`.
+`lease_id`. A `lease.pools` command reports through `lease.pools_changed`, whose
+`data.lease_pool_command` holds the `current` settings (null when off) and the
+`startup` settings they replace. Its receipt's `outcome` has the state
+`pools_changed` and the list `enabled_pools`.
 
 `resource.gpu_health_changed` contains `data.transitions` plus the complete
 bounded `data.gpu_health` projection needed for replay. Scruffy journals health
@@ -659,6 +664,8 @@ or a queue-wide pause. A timed job needs its time limit plus 120 seconds
 on the primary or an attached hold. Untimed jobs need an attached hold
 outside its ending margin or a primary outside its drain window.
 Elastic leases use the pool's time limits and margin.
+`pool_options` lists each configured pool with `fits` and the `reason` it would
+never request a lease for this job.
 
 CLI exit conventions are:
 

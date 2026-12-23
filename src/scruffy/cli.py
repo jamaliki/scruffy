@@ -20,6 +20,7 @@ from .client import (
     cancel_evacuation,
     cancel_job,
     cancel_jobs,
+    check_pools,
     clear_gpu_quarantine,
     drain_queue,
     explain,
@@ -33,6 +34,7 @@ from .client import (
     request_evacuation,
     resolve_job_reference,
     resume_queue,
+    set_pools,
     status,
     submit_job,
     submit_workflow,
@@ -46,6 +48,7 @@ from .client import (
 from .controller import run_controller
 from .dashboard import run_dashboard
 from .held_capacity import ensure_holds
+from .lease_runtime import probe_pools
 from .leases import load_lease_settings
 from .models import (
     DEFAULT_PROJECT,
@@ -312,6 +315,22 @@ def _lease_release(arguments: argparse.Namespace) -> int:
         _root(arguments), arguments.lease_id, request_id=arguments.request_id
     )
     return _lease_outcome(arguments, request, "releasing")
+
+
+def _pools_check(arguments: argparse.Namespace) -> int:
+    settings = load_lease_settings(Path(arguments.file))
+    result = check_pools(_root(arguments), settings)
+    if arguments.slurm:
+        result["slurm"] = probe_pools(_root(arguments), settings)
+    _json(result)
+    return 0
+
+
+def _pools_change(arguments: argparse.Namespace) -> int:
+    file = getattr(arguments, "file", None)
+    settings = load_lease_settings(Path(file)) if file is not None else None
+    request = set_pools(_root(arguments), settings, request_id=arguments.request_id)
+    return _lease_outcome(arguments, request, "pools_changed")
 
 
 def _hold_placement(arguments: argparse.Namespace) -> int:
@@ -792,7 +811,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--pools",
         metavar="FILE",
-        help="JSON lease-pool file enabling elastic leases submitted with sbatch",
+        help="JSON lease-pool file enabling elastic leases submitted with sbatch "
+        "(change it later with 'scruffy pools set')",
     )
     serve.add_argument(
         "--gpus-per-node",
@@ -1052,6 +1072,32 @@ def build_parser() -> argparse.ArgumentParser:
         "leases", help="show attached and elastic leases, pool backoff, and lease capacity"
     )
     leases_parser.set_defaults(handler=_leases)
+
+    pools = commands.add_parser(
+        "pools", help="check, set or turn off the elastic pools of a running controller"
+    )
+    pool_commands = pools.add_subparsers(dest="pools_command", required=True)
+    pools_check = pool_commands.add_parser(
+        "check", help="show which waiting jobs a pools file could take; changes nothing"
+    )
+    pools_check.add_argument("file", help="pools file")
+    pools_check.add_argument(
+        "--slurm",
+        action="store_true",
+        help="also ask 'sbatch --test-only' about each pool; submits nothing",
+    )
+    pools_check.set_defaults(handler=_pools_check)
+    for name, help_text in (
+        ("set", "use this pools file from now on, without a restart"),
+        ("off", "request no more leases; running leases drain and go back to Slurm"),
+    ):
+        operation = pool_commands.add_parser(name, help=help_text)
+        if name == "set":
+            operation.add_argument("file", help="pools file")
+        operation.add_argument("--request-id", help="stable retry identity")
+        operation.add_argument("--wait", action="store_true", help="wait for the outcome")
+        operation.add_argument("--timeout", type=float, help="bound --wait in seconds")
+        operation.set_defaults(handler=_pools_change)
 
     lease = commands.add_parser("lease", help="attach or release other allocations")
     lease_commands = lease.add_subparsers(dest="lease_command", required=True)
